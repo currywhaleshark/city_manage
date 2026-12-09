@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>화면 시안 · 도시 짓기 모드</title>
+    <style>
+      :root {
+        --paper: #fffaf0;
+        --paper-edge: #eadfc8;
+        --ink: #2f3a2b;
+        --ink-soft: #66705f;
+        --res: #6fbf73;
+        --com: #5aa0e6;
+        --ind: #e8b04a;
+        --warn: #e46f5a;
+        --wood: #b98552;
+        --wood-dark: #8a5d33;
+        --shadow: 0 3px 10px #0002, 0 1px 2px #0002;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; color: var(--ink); }
+      #view { position: fixed; inset: 0; }
+      .concept { position: fixed; inset: 0; pointer-events: none; display: none; }
+      .concept.on { display: block; }
+      .concept * { pointer-events: auto; }
+      .emoji { font-size: 1.25em; line-height: 1; }
+
+      /* switcher (not part of the designs) */
+      #switch { position: fixed; right: 12px; bottom: 12px; z-index: 50; display: flex; gap: 4px; background: #222c; padding: 4px; border-radius: 999px; font-size: 12px; }
+      #switch button { border: 0; border-radius: 999px; padding: 6px 12px; background: transparent; color: #ddd; cursor: pointer; }
+      #switch button.on { background: #fff; color: #222; font-weight: 700; }
+
+      /* ---------- A: 지도판 + 도구 카드 (선택안, 패드 가로 화면 기준) ----------
+         기준 화면: 1024×768 ~ 1366×1024 CSS px (iPad 9·10세대, 갤럭시 탭 A·S6 Lite 가로).
+         크기는 화면 높이에 따라 정해진 범위 안에서만 바뀐다. 손가락으로 누르는 것은 모두 44px 이상. */
+      #A {
+        --gap: clamp(10px, 1.6vh, 16px);
+        --edge-l: max(var(--gap), env(safe-area-inset-left));
+        --edge-r: max(var(--gap), env(safe-area-inset-right));
+        --tool: clamp(58px, 7.8vh, 72px);           /* 오른쪽 도구 카드 (시안 C의 64px 기준) */
+        --hand-w: clamp(76px, 10vh, 92px);           /* 펼쳐진 카드 */
+        --hand-h: clamp(114px, 14.8vh, 126px);
+        --tap: 44px;                                 /* 최소 터치 크기 */
+        --fs: clamp(13px, 1.75vh, 15px);             /* 기본 글자 */
+      }
+      .a-board { position: absolute; left: var(--edge-l); top: var(--gap); width: clamp(216px, 28vh, 252px); background: var(--paper); border-radius: 6px; padding: 10px 12px 12px; box-shadow: var(--shadow); transform: rotate(-1deg); font-size: var(--fs); }
+      .a-board::before { content: ""; position: absolute; top: -8px; left: 50%; width: 16px; height: 16px; margin-left: -8px; border-radius: 50%; background: #d9534f; box-shadow: inset -2px -2px 0 #0003; }
+      .a-board h1 { margin: 0 0 6px; font-size: calc(var(--fs) + 3px); }
+      .a-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+      .a-stats div { background: #f3ecdc; border-radius: 6px; padding: 4px 8px; }
+      .a-stats b { font-size: calc(var(--fs) + 2px); }
+      .a-demand { margin-top: 8px; display: flex; gap: 8px; align-items: flex-end; height: clamp(48px, 7vh, 60px); }
+      .a-demand .bar { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; font-size: 13px; }
+      .a-demand .bar i { display: block; width: 100%; border-radius: 4px 4px 0 0; }
+      .a-deck { position: absolute; right: var(--edge-r); top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 8px; }
+      .a-card { width: var(--tool); height: var(--tool); border-radius: 16px; background: #fff; box-shadow: var(--shadow); border: 3px solid transparent; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 12px; font-weight: 700; cursor: pointer; touch-action: manipulation; transition: transform 0.12s; }
+      .a-card .emoji { font-size: calc(var(--tool) * 0.36); }
+      .a-card:active { transform: scale(0.95); }
+      .a-card.sel { border-color: var(--ink); transform: translateX(-6px); }
+      .a-hand { position: absolute; right: calc(var(--edge-r) + var(--tool) + 14px); top: 50%; transform: translateY(-50%); display: flex; gap: 8px; }
+      .a-hand .a-card { width: var(--hand-w); height: var(--hand-h); padding: 6px 6px; text-align: center; font-weight: 500; font-size: 12px; line-height: 1.3; justify-content: flex-start; background: var(--paper); }
+      .a-hand .a-card .emoji { font-size: calc(var(--hand-w) * 0.3); }
+      .a-hand .a-card b { font-size: 14px; }
+      .a-hand .cost { margin-top: auto; background: #f3ecdc; border-radius: 999px; padding: 2px 8px; font-weight: 700; }
+      .a-note { position: absolute; width: clamp(170px, 22vh, 200px); background: #fff3a8; padding: 10px 12px; font-size: var(--fs); line-height: 1.4; box-shadow: var(--shadow); transform: rotate(2deg); }
+      .a-note small { display: block; color: var(--ink-soft); margin-bottom: 4px; font-size: 12px; }
+      .a-note button { margin-top: 8px; min-height: var(--tap); border: 0; background: var(--ink); color: #fff; border-radius: 8px; padding: 0 14px; font-size: 14px; font-weight: 700; cursor: pointer; touch-action: manipulation; }
+      .a-book { position: absolute; left: env(safe-area-inset-left); bottom: calc(var(--gap) + 76px); background: #5b7c4a; color: #fff; writing-mode: vertical-rl; min-width: var(--tap); padding: 14px 10px; border-radius: 0 12px 12px 0; font-size: 14px; font-weight: 700; box-shadow: var(--shadow); cursor: pointer; }
+      .a-clock { position: absolute; left: 50%; bottom: max(var(--gap), env(safe-area-inset-bottom)); transform: translateX(-50%); background: var(--paper); border-radius: 999px; padding: 4px 4px 4px 16px; box-shadow: var(--shadow); display: flex; gap: 8px; align-items: center; font-size: var(--fs); white-space: nowrap; }
+      .a-clock button { border: 0; background: #f3ecdc; border-radius: 999px; width: var(--tap); height: var(--tap); font-size: 16px; cursor: pointer; touch-action: manipulation; }
+      .a-rotate { display: none; position: fixed; inset: 0; z-index: 60; background: #2f3a2bee; color: #fff; font-size: 20px; font-weight: 700; align-items: center; justify-content: center; text-align: center; line-height: 1.6; }
+      @media (orientation: portrait) and (max-width: 900px) { .a-rotate { display: flex; } }
+      #view canvas { touch-action: none; }
+      body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; word-break: keep-all; }
+
+      /* ---------- B: 시장실 책상 ---------- */
+      .b-frame { position: absolute; inset: 0; border: 22px solid var(--wood); border-image: linear-gradient(135deg, #c99862, #a8743f 40%, #c08a52) 1; box-shadow: inset 0 0 0 3px var(--wood-dark); pointer-events: none; }
+      .b-residents { position: absolute; top: 30px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; }
+      .b-face { width: 58px; height: 58px; border-radius: 50%; background: var(--paper); border: 3px solid #fff; box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center; font-size: 30px; position: relative; cursor: pointer; }
+      .b-face .mood { position: absolute; right: -4px; bottom: -4px; font-size: 18px; background: #fff; border-radius: 50%; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; }
+      .b-face.talk { outline: 4px solid #ffcf4a; }
+      .b-bubble { position: absolute; top: 102px; left: 50%; transform: translateX(-30%); background: #fff; border-radius: 14px; padding: 10px 14px; font-size: 15px; box-shadow: var(--shadow); max-width: 300px; }
+      .b-bubble::before { content: ""; position: absolute; top: -10px; left: 30%; border: 10px solid transparent; border-top: 0; border-bottom-color: #fff; }
+      .b-stamps { position: absolute; left: 34px; bottom: 34px; width: 210px; height: 210px; }
+      .b-stamp { position: absolute; width: 66px; height: 66px; border-radius: 50%; background: var(--paper); box-shadow: 0 4px 0 var(--wood-dark), var(--shadow); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; cursor: pointer; }
+      .b-stamp .emoji { font-size: 24px; }
+      .b-stamp.main { left: 18px; bottom: 18px; width: 84px; height: 84px; background: #ffcf4a; font-size: 14px; }
+      .b-jars { position: absolute; right: 34px; bottom: 34px; display: flex; gap: 10px; align-items: flex-end; background: #0000; }
+      .b-jar { width: 46px; height: 120px; border-radius: 10px 10px 16px 16px; background: #ffffffaa; border: 3px solid #fff; position: relative; overflow: hidden; box-shadow: var(--shadow); }
+      .b-jar i { position: absolute; left: 0; right: 0; bottom: 0; }
+      .b-jar span { position: absolute; top: 4px; left: 0; right: 0; text-align: center; font-size: 20px; }
+      .b-plate { position: absolute; right: 34px; top: 30px; background: linear-gradient(#f5e6c8, #e9d3a8); border: 2px solid var(--wood-dark); border-radius: 6px; padding: 8px 14px; font-size: 14px; box-shadow: var(--shadow); line-height: 1.6; }
+      .b-plate b { font-size: 16px; }
+      .b-left { position: absolute; left: 34px; top: 30px; background: var(--paper); border-radius: 8px; padding: 8px 12px; box-shadow: var(--shadow); font-size: 14px; }
+
+      /* ---------- C: 그림책 ---------- */
+      .c-top { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; }
+      .c-chip { background: #fff; border-radius: 999px; padding: 8px 16px; font-size: 17px; font-weight: 800; box-shadow: var(--shadow); display: flex; gap: 6px; align-items: center; }
+      .c-chip.trust { background: #eaf5ff; }
+      .c-build { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); width: 96px; height: 96px; border-radius: 50%; background: #ff8a3d; color: #fff; border: 5px solid #fff; box-shadow: var(--shadow); font-size: 18px; font-weight: 800; display: flex; flex-direction: column; align-items: center; justify-content: center; cursor: pointer; }
+      .c-build .emoji { font-size: 30px; }
+      .c-pie { position: absolute; left: 50%; bottom: 22px; width: 0; height: 0; }
+      .c-pie .c-opt { position: absolute; width: 74px; height: 74px; margin: -37px 0 0 -37px; border-radius: 50%; background: #fff; box-shadow: var(--shadow); display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; cursor: pointer; }
+      .c-pie .c-opt .emoji { font-size: 26px; }
+      .c-speech { position: absolute; background: #fff; border: 3px solid var(--ink); border-radius: 20px; padding: 10px 14px; font-size: 16px; font-weight: 600; max-width: 230px; box-shadow: 4px 4px 0 var(--ink); }
+      .c-speech::after { content: ""; position: absolute; bottom: -16px; left: 28px; border: 12px solid transparent; border-top-color: var(--ink); border-bottom: 0; }
+      .c-speech .who { display: block; font-size: 12px; color: var(--ink-soft); font-weight: 500; }
+      .c-side { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 10px; }
+      .c-side button { width: 64px; height: 64px; border-radius: 18px; border: 0; background: #fff; box-shadow: var(--shadow); font-size: 12px; font-weight: 700; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; cursor: pointer; color: var(--ink); }
+      .c-side button .emoji { font-size: 24px; }
+      .c-side .badge { position: absolute; margin: -28px 0 0 40px; background: var(--warn); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 12px; }
+      .c-mission { position: absolute; left: 14px; top: 14px; background: #fff; border-radius: 16px; padding: 10px 14px; box-shadow: var(--shadow); font-size: 14px; width: 220px; }
+      .c-mission b { font-size: 15px; }
+      .c-prog { height: 10px; background: #eee; border-radius: 999px; margin-top: 6px; overflow: hidden; }
+      .c-prog i { display: block; height: 100%; width: 62%; background: var(--res); }
+      .c-time { position: absolute; left: 14px; bottom: 22px; background: #fff; border-radius: 999px; padding: 8px 14px; box-shadow: var(--shadow); font-size: 15px; font-weight: 700; display: flex; gap: 8px; align-items: center; }
+
+      #caption { position: fixed; left: 50%; bottom: 60px; transform: translateX(-50%); z-index: 40; display: none; }
+    </style>
+  </head>
+  <body>
+    <div id="view"></div>
+
+    <!-- A -->
+    <div class="concept on" id="A">
+      <div class="a-board">
+        <h1>🏘️ 새봄동</h1>
+        <div class="a-stats">
+          <div>👥 인구<br /><b>128명</b></div>
+          <div>💰 예산<br /><b>240</b></div>
+          <div>😊 만족도<br /><b>64</b></div>
+          <div>🤝 신뢰<br /><b>보통</b></div>
+        </div>
+        <div class="a-demand">
+          <div class="bar"><i style="height: 70%; background: var(--res)"></i>🏠</div>
+          <div class="bar"><i style="height: 40%; background: var(--com)"></i>🏪</div>
+          <div class="bar"><i style="height: 15%; background: var(--ind)"></i>🏭</div>
+        </div>
+      </div>
+      <div class="a-deck">
+        <div class="a-card"><span class="emoji">🛣️</span>길</div>
+        <div class="a-card sel"><span class="emoji">🏠</span>구역</div>
+        <div class="a-card"><span class="emoji">🏫</span>시설</div>
+        <div class="a-card"><span class="emoji">📜</span>정책</div>
+        <div class="a-card"><span class="emoji">🗣️</span>주민</div>
+      </div>
+      <div class="a-hand">
+        <div class="a-card"><span class="emoji">🏠</span><b>주거</b>사람이 살아요<span class="cost">1칸 2</span></div>
+        <div class="a-card"><span class="emoji">🏪</span><b>상업</b>가게가 생겨요<span class="cost">1칸 3</span></div>
+        <div class="a-card"><span class="emoji">🏭</span><b>공업</b>공장이 생겨요<span class="cost">1칸 3</span></div>
+      </div>
+      <div class="a-note" style="left: 46%; top: 22%">
+        <small>📌 강변 주민</small>
+        "아침마다 다리가 꽉 막혀서 회사에 늦어요."
+        <br /><button>살펴보기</button>
+      </div>
+      <div class="a-book">📒 동네 수첩</div>
+      <div class="a-clock">☀️ 2일차 오전 8:20 <button>⏸</button><button>▶▶</button></div>
+      <div class="a-rotate">📱↻<br />패드를 가로로 돌려 주세요</div>
+    </div>
+
+    <!-- B -->
+    <div class="concept" id="B">
+      <div class="b-frame"></div>
+      <div class="b-left">🏘️ <b>새봄동</b> · 2일차 오전 8:20 ⏸ ▶▶</div>
+      <div class="b-residents">
+        <div class="b-face">👵<span class="mood">😊</span></div>
+        <div class="b-face talk">🧑‍💼<span class="mood">😟</span></div>
+        <div class="b-face">🧒<span class="mood">😐</span></div>
+        <div class="b-face">🧑‍🍳<span class="mood">😊</span></div>
+        <div class="b-face">👷<span class="mood">😊</span></div>
+      </div>
+      <div class="b-bubble"><b>강변 회사원</b><br />아침마다 다리가 꽉 막혀서 회사에 늦어요. 다리를 하나 더 놓거나 버스가 있으면 좋겠어요.</div>
+      <div class="b-plate">👥 인구 <b>128명</b><br />💰 예산 <b>240</b><br />😊 만족도 <b>64</b><br />🤝 신뢰 <b>보통</b></div>
+      <div class="b-stamps">
+        <div class="b-stamp main"><span class="emoji">🔨</span>짓기</div>
+        <div class="b-stamp" style="left: 18px; bottom: 120px"><span class="emoji">🛣️</span>길</div>
+        <div class="b-stamp" style="left: 92px; bottom: 100px"><span class="emoji">🏠</span>구역</div>
+        <div class="b-stamp" style="left: 120px; bottom: 26px"><span class="emoji">🏫</span>시설</div>
+        <div class="b-stamp" style="left: 140px; bottom: 140px"><span class="emoji">📜</span>정책</div>
+      </div>
+      <div class="b-jars">
+        <div class="b-jar"><span>🏠</span><i style="height: 70%; background: var(--res)"></i></div>
+        <div class="b-jar"><span>🏪</span><i style="height: 40%; background: var(--com)"></i></div>
+        <div class="b-jar"><span>🏭</span><i style="height: 15%; background: var(--ind)"></i></div>
+      </div>
+    </div>
+
+    <!-- C -->
+    <div class="concept" id="C">
+      <div class="c-mission"><b>🎯 오늘의 목표</b><br />인구 200명 만들기<div class="c-prog"><i></i></div><small>128 / 200명</small></div>
+      <div class="c-top">
+        <div class="c-chip">👥 128</div>
+        <div class="c-chip">💰 240</div>
+        <div class="c-chip">😊 64</div>
+        <div class="c-chip trust">🤝 보통</div>
+      </div>
+      <div class="c-speech" style="left: 44%; top: 20%"><span class="who">강변 회사원 😟</span>다리가 꽉 막혀서 회사에 늦어요!</div>
+      <div class="c-side">
+        <button><span class="emoji">📊</span>수요</button>
+        <button><span class="emoji">🗺️</span>지도</button>
+        <button><span class="emoji">🗣️</span>주민<span class="badge">2</span></button>
+        <button><span class="emoji">📒</span>수첩</button>
+      </div>
+      <div class="c-pie">
+        <div class="c-opt" style="left: -120px; top: -44px"><span class="emoji">🛣️</span>길</div>
+        <div class="c-opt" style="left: -58px; top: -118px"><span class="emoji">🏠</span>구역</div>
+        <div class="c-opt" style="left: 58px; top: -118px"><span class="emoji">🏫</span>시설</div>
+        <div class="c-opt" style="left: 120px; top: -44px"><span class="emoji">📜</span>정책</div>
+      </div>
+      <div class="c-build"><span class="emoji">🔨</span>짓기</div>
+      <div class="c-time">☀️ 2일 8:20 ⏸ ▶▶</div>
+    </div>
+
+    <div id="switch">
+      <button data-c="A" class="on">A 지도판·카드</button>
+      <button data-c="B">B 시장실 책상</button>
+      <button data-c="C">C 그림책</button>
+    </div>
+
+    <script type="module">
+      import * as THREE from "three";
+      import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+      import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+
+      document.querySelectorAll("#switch button").forEach((b) =>
+        b.addEventListener("click", () => {
+          document.querySelectorAll("#switch button").forEach((x) => x.classList.toggle("on", x === b));
+          document.querySelectorAll(".concept").forEach((c) => c.classList.toggle("on", c.id === b.dataset.c));
+        }),
+      );
+
+      const CELL = 8;
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      renderer.setSize(innerWidth, innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      document.getElementById("view").appendChild(renderer.domElement);
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color("#cfe3c4");
+      const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 1, 2000);
+      camera.position.set(-70, 120, 150);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(8, 0, 4);
+      controls.update();
+      scene.add(new THREE.HemisphereLight("#fffaf0", "#7d9070", 1.7));
+      const sun = new THREE.DirectionalLight("#fff1d6", 2.4);
+      sun.position.set(-60, 120, 70);
+      sun.castShadow = true;
+      sun.shadow.mapSize.set(2048, 2048);
+      Object.assign(sun.shadow.camera, { left: -140, right: 140, top: 140, bottom: -140, far: 400 });
+      scene.add(sun);
+
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(CELL * 30, CELL * 30), new THREE.MeshLambertMaterial({ color: "#b9d4a4" }));
+      ground.rotation.x = -Math.PI / 2;
+      ground.receiveShadow = true;
+      scene.add(ground);
+      const river = new THREE.Mesh(new THREE.PlaneGeometry(CELL * 3, CELL * 30), new THREE.MeshLambertMaterial({ color: "#7fb7d9" }));
+      river.rotation.x = -Math.PI / 2;
+      river.position.set(CELL * 6.5, 0.05, 0);
+      scene.add(river);
+
+      const cache = new Map();
+      const loader = new GLTFLoader();
+      const get = (name) => {
+        if (!cache.has(name)) cache.set(name, new Promise((r) => loader.load(`/assets/polyfork/${name}.glb`, (g) => {
+          g.scene.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+          r(g.scene);
+        })));
+        return cache.get(name);
+      };
+      // place model centred on cell (cx, cz), rotation in quarter turns, front faces +Z at rot 0
+      async function put(name, cx, cz, rot = 0, w = 1, d = 1) {
+        const src = await get(name);
+        const obj = src.clone(true);
+        const box = new THREE.Box3().setFromObject(obj);
+        const c = box.getCenter(new THREE.Vector3());
+        const pivot = new THREE.Group();
+        obj.position.set(-c.x, -box.min.y, -c.z);
+        pivot.add(obj);
+        pivot.rotation.y = (rot * Math.PI) / 2;
+        pivot.position.set((cx + (w - 1) / 2) * CELL, 0, (cz + (d - 1) / 2) * CELL);
+        scene.add(pivot);
+      }
+      const zone = (cx, cz, color) => {
+        const m = new THREE.Mesh(new THREE.PlaneGeometry(CELL - 0.6, CELL - 0.6), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.45 }));
+        m.rotation.x = -Math.PI / 2;
+        m.position.set(cx * CELL, 0.06, cz * CELL);
+        scene.add(m);
+      };
+
+      // roads: east-west at cz=0, north-south at cx=-1, bridge over river at cz=0
+      for (let x = -9; x <= 11; x++) put("street-tile-c7e3cf", x, 0, 0);
+      for (let z = -9; z <= 9; z++) if (z !== 0) put("street-tile-c7e3cf", -1, z, 1);
+      // north side (front +Z faces road)
+      put("narrow-walk-up-41f10c", -5, -1, 0);
+      put("brownstone-row-house-1b84fd", -4, -1, 0);
+      put("brownstone-row-house-1b84fd", -3, -1, 0);
+      put("brick-tenement-7d2014", -2, -1, 0);
+      put("corner-shop-5aec8c", 0, -1, 0);
+      put("one-storey-shop-row-83c958", 1, -1, 0, 2, 1);
+      put("street-diner-40fc87", 3, -1, 0);
+      // south side (rotate to face road)
+      put("public-school-19ade5", -4, 1, 2, 3, 2);
+      put("construction-hoarding-c286ac", 0, 1, 2);
+      put("scaffolding-section-6554c0", 0.3, 1.3, 2);
+      put("narrow-walk-up-41f10c", 1, 1, 2);
+      put("auto-repair-garage-b91464", 9, 1, 2, 2, 1);
+      put("cast-iron-loft-b04b5a", 9, -1, 0, 2, 1);
+      // west of north-south road
+      put("brownstone-row-house-1b84fd", -2, -3, 1);
+      put("brownstone-row-house-1b84fd", -2, -4, 1);
+      put("narrow-walk-up-41f10c", 0, -3, 3);
+      // zoned but empty
+      [[2, 1], [3, 1], [-2, 3], [-2, 4]].forEach(([x, z]) => zone(x, z, "#6fbf73"));
+      [[4, -1], [5, -1]].forEach(([x, z]) => zone(x, z, "#5aa0e6"));
+      [[10, -2], [10, 2]].forEach(([x, z]) => zone(x, z, "#e8b04a"));
+      // trees, cars
+      [[-6, 2], [-7, 2], [-6, 3], [2, -3], [3, -4], [-8, -2], [4, 3]].forEach(([x, z]) => put("street-tree-0d33f3", x, z));
+      put("compact-hatchback-386417", 2.2, -0.15, 1);
+      put("yellow-cab-8df4a0", 5.8, -0.15, 1);
+      put("city-bus-49fd97", -5.5, 0.15, 3);
+      put("garbage-truck-a7ffbf", -1.15, -5.5, 0);
+      put("delivery-truck-a9537e", 7.5, 0.15, 3);
+
+      renderer.setAnimationLoop(() => renderer.render(scene, camera));
+      addEventListener("resize", () => {
+        camera.aspect = innerWidth / innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+      });
+    </script>
+  </body>
+</html>
