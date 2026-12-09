@@ -1,6 +1,7 @@
 import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
 import { BuildCity, DIRS, GRID, RIVER, cellIndex, singleMax, zoneMax, type Lot } from "./city";
 import { COSTS, FACILITY_TYPES, SEWAGE_CAPACITY, type FacilityKind } from "./facilities";
+import { updateServices } from "./services";
 
 /**
  * Demand, satisfaction and growth of the build mode.
@@ -114,17 +115,24 @@ export interface Context {
   facilities: Record<FacilityKind, { x: number; z: number }[]>;
   /** Share of households whose waste water reaches the river untreated (0..1). */
   untreated: number;
+  /** Working schools with their id, for crowding. */
+  schools: { id: number; x: number; z: number }[];
 }
 
 const lotPoint = (lot: Lot) => ({ x: lot.x + (lot.size - 1) / 2, z: lot.z + (lot.size - 1) / 2 });
 
 export function context(city: BuildCity, congestion?: Float32Array): Context {
   const facilities: Context["facilities"] = { school: [], park: [], library: [], community: [], recycling: [], sewage: [] };
+  const schools: Context["schools"] = [];
   if (!city.unpaid)
-    for (const f of city.facilities.values()) facilities[f.kind].push({ x: f.x + (f.size - 1) / 2, z: f.z + (f.size - 1) / 2 });
+    for (const f of city.facilities.values()) {
+      const c = { x: f.x + (f.size - 1) / 2, z: f.z + (f.size - 1) / 2 };
+      facilities[f.kind].push(c);
+      if (f.kind === "school") schools.push({ id: f.id, ...c });
+    }
   const t = totals(city);
   const untreated = t.households > 0 ? Math.max(0, t.households - facilities.sewage.length * SEWAGE_CAPACITY) / t.households : 0;
-  const ctx: Context = { totals: t, shops: [], works: [], homes: [], congestion, facilities, untreated };
+  const ctx: Context = { totals: t, shops: [], works: [], homes: [], congestion, facilities, untreated, schools };
   for (const lot of city.lots.values()) {
     if (lot.stage !== "built" && lot.occupants === 0) continue;
     const p = { ...lotPoint(lot), n: lot.occupants };
@@ -158,6 +166,26 @@ export function satisfaction(
   if (jam > 0.35) add("🚗", "앞길이 자주 막혀요", -Math.round(jam * 20));
 
   const nearest = (list: { x: number; z: number }[]) => list.reduce((m, q) => Math.min(m, dist(p, q)), Infinity);
+  // rubbish at this lot and next door
+  const own = (at as Partial<Lot>).garbage ?? 0;
+  let neighbourBags = 0;
+  for (let dz = -1; dz <= at.size; dz++)
+    for (let dx = -1; dx <= at.size; dx++) {
+      const id = city.cell(at.x + dx, at.z + dz)?.lot;
+      if (id == null || (dx >= 0 && dz >= 0 && dx < at.size && dz < at.size)) continue;
+      neighbourBags = Math.max(neighbourBags, city.lots.get(id)?.garbage ?? 0);
+    }
+  if (own >= 4) add("🗑️", "쓰레기가 쌓였어요", zone === "residential" ? -12 : zone === "commercial" ? -8 : -5);
+  else if (neighbourBags >= 6) add("🗑️", "옆집 쓰레기 냄새가 나요", -5);
+  // cars parked in the street nearby
+  let parkedNear = 0;
+  for (let dz = -1; dz <= at.size; dz++)
+    for (let dx = -1; dx <= at.size; dx++) {
+      const c = city.cell(at.x + dx, at.z + dz);
+      if (c?.road) parkedNear = Math.max(parkedNear, city.services.parked.get(cellIndex(at.x + dx, at.z + dz)) ?? 0);
+    }
+  if (parkedNear >= 2)
+    add("🚙", zone === "commercial" ? "손님이 차 댈 곳이 없어요" : "길가 주차 때문에 다니기 힘들어요", zone === "commercial" ? -4 : -6);
   const within = (list: { x: number; z: number; n: number }[], r: number) =>
     list.reduce((s, q) => s + (dist(p, q) <= r ? q.n : 0), 0);
 
@@ -172,17 +200,23 @@ export function satisfaction(
     else if (work <= 5) add("🏭", "공장이 가까워요", parkNear ? -4 : -10);
     const f = ctx.facilities;
     const hh = ctx.totals.households;
-    if (nearest(f.school) <= FACILITY_TYPES.school.radius) add("🏫", "학교가 가까워요", 12);
-    else if (hh >= 30) add("🏫", "학교가 멀어요", -10);
+    let school: { id: number; d: number } | null = null;
+    for (const sc of ctx.schools) {
+      const d = dist(p, sc);
+      if (d <= FACILITY_TYPES.school.radius && (!school || d < school.d)) school = { id: sc.id, d };
+    }
+    if (school) {
+      add("🏫", "학교가 가까워요", 12);
+      if ((city.services.schoolLoad.get(school.id) ?? 0) > 1) add("🏫", "학교가 붐벼요", -8);
+    } else if (hh >= 30) add("🏫", "학교가 멀어요", -10);
     if (nearest(f.park) <= FACILITY_TYPES.park.radius) add("🌳", "공원이 가까워요", 8);
     if (nearest(f.library) <= FACILITY_TYPES.library.radius) add("📚", "도서관이 가까워요", 6);
     if (nearest(f.community) <= FACILITY_TYPES.community.radius) add("🏛️", "주민센터가 가까워요", 4);
-    const recycle = nearest(f.recycling);
-    if (recycle <= 2.5) add("♻️", "자원순환센터 냄새가 나요", -8);
-    else if (hh >= 20 && recycle > FACILITY_TYPES.recycling.radius) add("🗑️", "쓰레기를 가져가지 않아요", -12);
+    if (nearest(f.recycling) <= 2.5) add("♻️", "자원순환센터 냄새가 나요", -8);
     if (nearest(f.sewage) <= 2.5) add("💧", "하수처리시설이 가까워요", -6);
     const river = p.x < RIVER.x0 ? RIVER.x0 - p.x : p.x > RIVER.x1 ? p.x - RIVER.x1 : 0;
-    if (hh > 60 && ctx.untreated > 0.05 && river <= 4) add("🤢", "강에서 냄새가 나요", -Math.round(4 + 10 * ctx.untreated));
+    const dirt = city.services.river[Math.max(0, Math.min(GRID - 1, Math.round(p.z)))];
+    if (river <= 4 && dirt > 0.3) add("🤢", "강에서 냄새가 나요", -Math.round(4 + 12 * dirt));
     if (ctx.totals.households > 10 && ctx.totals.jobs < ctx.totals.households * 0.6)
       add("💼", "동네에 일할 곳이 적어요", -8);
     let trees = 0;
@@ -197,15 +231,11 @@ export function satisfaction(
     else add("👥", "손님이 적어요", -15);
     if (ctx.works.length) add("📦", "가까운 공장에서 물건이 와요", 5);
     else add("📦", "물건을 멀리서 가져와요", -5);
-    if (ctx.totals.households >= 20 && nearest(ctx.facilities.recycling) > FACILITY_TYPES.recycling.radius)
-      add("🗑️", "쓰레기를 가져가지 않아요", -8);
   } else {
     if (ctx.totals.households >= ctx.totals.jobs) add("👷", "일할 사람이 충분해요", 10);
     else add("👷", "일할 사람이 부족해요", -10);
     const home = nearest(ctx.homes);
     if (home <= 2.5) add("🏠", "집이 너무 가까워서 눈치가 보여요", -5);
-    if (ctx.totals.households >= 20 && nearest(ctx.facilities.recycling) > FACILITY_TYPES.recycling.radius)
-      add("🗑️", "쓰레기를 가져가지 않아요", -5);
   }
   const score = Math.max(0, Math.min(100, Math.round(base + reasons.reduce((s, r) => s + r.delta, 0))));
   return { score, reasons };
@@ -285,6 +315,7 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
         news.push("🎉 첫 주민이 이사 왔어요!");
     }
   }
+  city.services = updateServices(city);
   let ctx = context(city, congestion);
   const d = demand(ctx.totals);
   // 2. new buildings on empty zoned cells

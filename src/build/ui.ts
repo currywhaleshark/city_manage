@@ -2,6 +2,7 @@ import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
 import type { Demand, Satisfaction, Totals } from "./growth";
 import type { Lot } from "./city";
 import { FACILITY_ORDER, FACILITY_TYPES, type FacilityKind } from "./facilities";
+import { PROBLEM_INFO, type Problem, type ProblemKind } from "./problems";
 
 export type Tool = "road" | "zone" | "clear" | "facility" | null;
 
@@ -18,6 +19,7 @@ export interface UIHandlers {
   pause(): void;
   speed(): void;
   closeLot(): void;
+  openProblem(kind: ProblemKind): void;
   reset(): void;
 }
 
@@ -56,6 +58,8 @@ export class BuildUI {
   private goal = el("div", "b-goal");
   private toastEl = el("div", "b-toast");
   readonly tip = el("div", "b-tip");
+  private pins = el("div", "b-pins");
+  private pinEls = new Map<ProblemKind, HTMLButtonElement>();
   private current: Tool = null;
   private zone: Zone = "residential";
   private facility: FacilityKind = "park";
@@ -136,7 +140,7 @@ export class BuildUI {
 
     this.tip.hidden = true;
     const rotate = el("div", "b-rotate", "📱↻<br />패드를 가로로 돌려 주세요");
-    this.root.append(board, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, clock, this.toastEl, this.tip, rotate);
+    this.root.append(this.pins, board, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, clock, this.toastEl, this.tip, rotate);
   }
 
   setTool(tool: Tool, zone = this.zone, facility = this.facility) {
@@ -259,6 +263,48 @@ export class BuildUI {
     close.onclick = () => this.h.closeLot();
     this.note.appendChild(close);
     this.note.hidden = false;
+  }
+
+  /** Map pins for open problems; positions are set every frame by placePins. */
+  setProblems(problems: Problem[]) {
+    const keep = new Set(problems.map((p) => p.kind));
+    for (const [kind, pin] of this.pinEls)
+      if (!keep.has(kind)) {
+        pin.remove();
+        this.pinEls.delete(kind);
+      }
+    for (const p of problems) {
+      let pin = this.pinEls.get(p.kind);
+      if (!pin) {
+        pin = el("button", "b-pin", `${PROBLEM_INFO[p.kind].emoji}<b>!</b>`);
+        pin.setAttribute("aria-label", PROBLEM_INFO[p.kind].title);
+        pin.onclick = () => this.h.openProblem(p.kind);
+        this.pins.appendChild(pin);
+        this.pinEls.set(p.kind, pin);
+      }
+      pin.classList.toggle("new", !p.seen);
+    }
+  }
+
+  placePins(positions: Map<ProblemKind, { x: number; y: number; visible: boolean }>) {
+    for (const [kind, pin] of this.pinEls) {
+      const p = positions.get(kind);
+      pin.hidden = !p?.visible;
+      if (p) {
+        pin.style.left = `${p.x}px`;
+        pin.style.top = `${p.y}px`;
+      }
+    }
+  }
+
+  showProblem(p: Problem) {
+    const info = PROBLEM_INFO[p.kind];
+    this.showText(
+      `${info.emoji} ${info.title}`,
+      `<div class="fact">📊 ${p.fact}</div>` +
+        info.voices.map((v) => `<div class="voice"><b>${v.who}</b> “${v.text}”</div>`).join("") +
+        `<div class="status">💡 ${info.hint}</div>`,
+    );
   }
 
   hideLot() {

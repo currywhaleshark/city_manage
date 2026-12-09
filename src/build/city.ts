@@ -1,6 +1,7 @@
 import { ZONE_LEVELS, type Zone } from "./buildings";
 import { CELL } from "./buildings/shapes";
 import { COSTS, FACILITY_TYPES, type Facility, type FacilityKind } from "./facilities";
+import { emptyServices, type Services } from "./services";
 
 /**
  * State of a city the student builds from empty land: a square grid of cells,
@@ -60,6 +61,8 @@ export interface Lot {
   seed: number;
   /** Households (residential), shops (commercial) or workers (industrial). */
   occupants: number;
+  /** Rubbish bags waiting at the kerb (phase 3). */
+  garbage?: number;
 }
 
 export const cellIndex = (x: number, z: number) => z * GRID + x;
@@ -100,6 +103,8 @@ export class BuildCity {
   budget = COSTS.start;
   /** True after a morning when upkeep could not be paid: facilities stop helping until it is. */
   unpaid = false;
+  /** Rubbish, river, schools and street parking, refreshed every game hour (not saved). */
+  services: Services = emptyServices();
   /** Last morning's taxes and upkeep, for the budget note. */
   lastIncome = 0;
   lastUpkeep = 0;

@@ -47,6 +47,9 @@ export class BuildRenderer {
   private mapMode: "normal" | "satisfaction" = "normal";
   private sats = new Map<number, Satisfaction>();
   private rings = new THREE.Group();
+  private riverMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshLambertMaterial>;
+  private bags = new THREE.Mesh(new THREE.BufferGeometry(), this.buildingMaterial);
+  private parkedMesh!: THREE.InstancedMesh;
   private carMeshes: THREE.InstancedMesh[] = [];
   private roadVersion = -1;
   private lotVersion = -1;
@@ -93,6 +96,18 @@ export class BuildRenderer {
     river.rotation.x = -Math.PI / 2;
     river.position.set(cellCentre(RIVER.x0, 0).x - CELL / 2 + riverW / 2, 0.03, 0);
     this.scene.add(outside, ground, river);
+    // the river inside the map, coloured row by row by how dirty it is
+    this.riverMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(riverW, GRID * CELL, 1, GRID).rotateX(-Math.PI / 2),
+      new THREE.MeshLambertMaterial({ vertexColors: true }),
+    );
+    this.riverMesh.position.set(river.position.x, 0.05, 0);
+    const n = this.riverMesh.geometry.getAttribute("position").count;
+    this.riverMesh.geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+    this.scene.add(this.riverMesh);
+    this.setRiver(new Float32Array(GRID));
+    this.bags.castShadow = true;
+    this.scene.add(this.bags);
 
     for (const m of [this.roads, this.trees]) {
       m.castShadow = m.receiveShadow = true;
@@ -407,21 +422,81 @@ export class BuildRenderer {
     const geo = fallback.build();
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 });
     for (let k = 0; k < 3; k++) {
-      const mesh = new THREE.InstancedMesh(geo, material, 300);
+      const mesh = new THREE.InstancedMesh(geo, material, 400);
       mesh.count = 0;
       mesh.castShadow = true;
       mesh.frustumCulled = false;
       this.carMeshes.push(mesh);
       this.scene.add(mesh);
     }
+    this.parkedMesh = new THREE.InstancedMesh(geo, material, 120);
+    this.parkedMesh.count = 0;
+    this.parkedMesh.castShadow = true;
+    this.parkedMesh.frustumCulled = false;
+    this.scene.add(this.parkedMesh);
     const models = ["compact-hatchback-386417", "yellow-cab-8df4a0", "delivery-truck-a9537e"];
     const loader = new GLTFLoader();
     models.forEach((name, k) =>
       loader.load(`./assets/polyfork/${name}.glb`, (gltf) => {
         const merged = bakeVertexColors(gltf.scene);
         if (merged) this.carMeshes[k].geometry = merged;
+        if (merged && k === 0) this.parkedMesh.geometry = merged;
       }),
     );
+  }
+
+  /** River colour from clean blue to murky green-brown, row by row. */
+  setRiver(dirt: Float32Array) {
+    const clean = new THREE.Color("#7fb7d9"), murky = new THREE.Color("#7a7a45"), c = new THREE.Color();
+    const colors = this.riverMesh.geometry.getAttribute("color") as THREE.BufferAttribute;
+    for (let i = 0; i < colors.count; i++) {
+      const row = Math.min(GRID - 1, Math.floor(i / 2));
+      c.copy(clean).lerp(murky, Math.min(1, dirt[row] * 1.1));
+      colors.setXYZ(i, c.r, c.g, c.b);
+    }
+    colors.needsUpdate = true;
+  }
+
+  /** Rubbish bags at the kerb, river colour and cars parked in the street. */
+  showServices(city: BuildCity) {
+    this.setRiver(city.services.river);
+    const s = new ShapeBuilder();
+    let any = false;
+    const bagColors = [0x2c3a2c, 0x3a3f44, 0x2f4f6f, 0x4a4a2a];
+    for (const lot of city.lots.values()) {
+      const n = Math.min(9, Math.floor((lot.garbage ?? 0) / 2));
+      if (!n) continue;
+      const a = city.lotAccess(lot);
+      const [fx, fz] = DIRS[a?.dir ?? 2];
+      const c = city.lotCentre(lot);
+      const edge = (lot.size * CELL) / 2 - 1.2;
+      for (let k = 0; k < n; k++) {
+        const side = (k % 3) * 0.75 - 0.75 + 2.2, row = Math.floor(k / 3) * 0.7;
+        const x = c.x + fx * (edge - row) + -fz * side, z = c.z + fz * (edge - row) + fx * side;
+        s.box(0.7, 0.6 + (k % 2) * 0.15, 0.7, x, 0.08, z, bagColors[(k + lot.id) % bagColors.length]);
+      }
+      any = true;
+    }
+    this.bags.geometry.dispose();
+    this.bags.geometry = any ? s.build() : new THREE.BufferGeometry();
+    // parked cars line the kerb on the shop side of the road
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1), pos = new THREE.Vector3();
+    let count = 0;
+    for (const [i, n] of city.services.parked) {
+      const x = i % GRID, z = (i / GRID) | 0;
+      let side = DIRS.findIndex(([dx, dz]) => city.cell(x + dx, z + dz)?.zone === "commercial");
+      if (side < 0) side = 2;
+      const [dx, dz] = DIRS[side];
+      const p = cellCentre(x, z);
+      for (let k = 0; k < Math.min(3, n) && count < 120; k++) {
+        const along = (k - 1) * 2.7;
+        q.setFromAxisAngle(up, Math.atan2(-dz, dx));
+        m.compose(pos.set(p.x + dx * 2.9 + -dz * along, 0.06, p.z + dz * 2.9 + dx * along), q, one);
+        this.parkedMesh.setMatrixAt(count++, m);
+      }
+    }
+    this.parkedMesh.count = count;
+    this.parkedMesh.instanceMatrix.needsUpdate = true;
   }
 
   updateCars(traffic: Traffic) {
@@ -434,14 +509,14 @@ export class BuildRenderer {
     for (const c of traffic.cars) {
       const mesh = this.carMeshes[c.kind];
       const i = counts[c.kind]++;
-      if (i >= 300) continue;
+      if (i >= 400) continue;
       const onBridge = c.x > cellCentre(RIVER.x0, 0).x - CELL / 2 && c.x < cellCentre(RIVER.x1, 0).x + CELL / 2;
       q.setFromAxisAngle(up, c.heading);
       m.compose(pos.set(c.x, onBridge ? 0.66 : 0.06, c.z), q, one);
       mesh.setMatrixAt(i, m);
     }
     this.carMeshes.forEach((mesh, k) => {
-      mesh.count = Math.min(300, counts[k]);
+      mesh.count = Math.min(400, counts[k]);
       mesh.instanceMatrix.needsUpdate = true;
     });
   }

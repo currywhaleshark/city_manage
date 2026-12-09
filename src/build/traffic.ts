@@ -21,15 +21,30 @@ export interface Car {
   x: number;
   z: number;
   heading: number;
+  /** Junction cell this car holds a turn in (-1 none) and its index along the path. */
+  inside: number;
+  insideIdx: number;
+}
+
+interface Junction {
+  occ: Set<Car>;
+  /** Cell the current occupants came from; cars from the same side may follow in. */
+  from: number;
+  /** Since when (driving seconds) each approach has had a car waiting at the stop line. */
+  waits: Map<number, number>;
 }
 
 const LANE = 1.8;
 const VMAX = 11;
 const GAP_STOP = 6.5;
 const GAP_FREE = 15;
-export const MAX_CARS = 260;
-/** Cars spawned per game hour at most; above this one car stands for several trips. */
-const HOURLY_CAR_BUDGET = 90;
+export const MAX_CARS = 360;
+/**
+ * A game hour lasts only seconds while a drive across town takes several game hours of
+ * driving time, so one car on screen stands for several trips. This keeps the number of
+ * cars on the road close to what the town would really have, and still grows with it.
+ */
+export const CAR_SHARE = 0.45;
 
 interface Place {
   road: number;
@@ -40,6 +55,13 @@ export class Traffic {
   cars: Car[] = [];
   /** Share of stopped cars per road cell (0..1), smoothed; read by satisfaction. */
   congestion = new Float32Array(GRID * GRID);
+  /** Most stopped cars seen on each road cell during the current hour (for problem checks). */
+  hourPeak = new Float32Array(GRID * GRID);
+  /** Speed cap (m/s) per road cell, e.g. where parked cars narrow the road; 0 = none. */
+  slow = new Float32Array(GRID * GRID);
+  private junctions = new Map<number, Junction>();
+  private isJunction = new Uint8Array(GRID * GRID);
+  private clock = 0;
   private queue: { at: number; from: number; to: number; kind: CarKind }[] = [];
   private paths = new Map<string, number[] | null>();
   private roadVersion = -1;
@@ -50,6 +72,7 @@ export class Traffic {
     this.syncRoads(city);
     // trips left over from the last hour leave as soon as there is room
     for (const q of this.queue) q.at = 0;
+    this.hourPeak.fill(0);
     const homes: Place[] = [], jobs: Place[] = [], shops: Place[] = [], works: Place[] = [];
     for (const lot of city.lots.values()) {
       if (lot.occupants <= 0) continue;
@@ -98,7 +121,7 @@ export class Traffic {
       const n = this.rng.next() < 0.6 ? 1 : 0;
       for (let i = 0; i < n; i++) trips.push(this.rng.next() < 0.5 ? { from: gates[0], to: gates[1], kind: 2 } : { from: gates[1], to: gates[0], kind: 0 });
     }
-    const keep = Math.min(1, HOURLY_CAR_BUDGET / Math.max(1, trips.length));
+    const keep = CAR_SHARE;
     for (const trip of trips)
       if (trip.from !== undefined && trip.to !== undefined && trip.from !== trip.to && this.rng.next() < keep)
         this.queue.push({ ...trip, at: this.rng.next() });
@@ -111,6 +134,17 @@ export class Traffic {
     this.paths.clear();
     // drop cars whose road was removed
     this.cars = this.cars.filter((c) => c.cells.every((i) => city.cells[i].road));
+    // junctions: road cells joined to three or four roads
+    this.isJunction.fill(0);
+    for (let i = 0; i < GRID * GRID; i++) {
+      if (!city.cells[i].road) continue;
+      const x = i % GRID, z = (i / GRID) | 0;
+      let n = 0;
+      for (const [dx, dz] of DIRS) if (city.cell(x + dx, z + dz)?.road) n++;
+      if (n >= 3) this.isJunction[i] = 1;
+    }
+    this.junctions.clear();
+    for (const c of this.cars) c.inside = c.insideIdx = -1;
   }
 
   private path(city: BuildCity, from: number, to: number): number[] | null {
@@ -183,9 +217,56 @@ export class Traffic {
         this.queue.sort((a, b) => a.at - b.at);
         break;
       }
-      this.cars.push({ pts, cells: path, seg: 0, t: 0, v: 0, kind: trip.kind, x: pts[0].x, z: pts[0].z, heading: 0 });
+      this.cars.push({ pts, cells: path, seg: 0, t: 0, v: 0, kind: trip.kind, x: pts[0].x, z: pts[0].z, heading: 0, inside: -1, insideIdx: -1 });
     }
+    // big time steps are split so queues stay stable at high speed
+    const steps = Math.max(1, Math.ceil(dt / 0.12));
+    for (let i = 0; i < steps; i++) this.move(dt / steps);
+  }
 
+  private junction(cell: number) {
+    let j = this.junctions.get(cell);
+    if (!j) this.junctions.set(cell, (j = { occ: new Set(), from: -1, waits: new Map() }));
+    return j;
+  }
+
+  /**
+   * May this car enter the junction ahead? One approach side at a time (cars from the same side
+   * may follow each other in), the side waiting longest goes next, and nobody enters unless
+   * there is room to leave on the other side (no blocking the box).
+   */
+  private admit(c: Car, bySeg: Map<string, Car[]>): "ok" | "exit" | "turn" {
+    const J = c.cells[c.seg + 1], from = c.cells[c.seg];
+    const j = this.junction(J);
+    const exit = c.cells[c.seg + 2];
+    if (exit !== undefined) {
+      const out = bySeg.get(`${J}>${exit}`);
+      if (out?.length && out[out.length - 1].t < GAP_STOP + 2) return "exit";
+    }
+    let oldest = from, oldestSince = j.waits.get(from) ?? this.clock;
+    for (const [side, since] of j.waits) if (since < oldestSince) (oldest = side), (oldestSince = since);
+    if (j.occ.size === 0) {
+      if (oldest !== from && this.clock - oldestSince > 0.5) return "turn";
+    } else {
+      if (j.from !== from || j.occ.size >= 4) return "turn";
+      if (oldest !== from && this.clock - oldestSince > 4) return "turn"; // let the other side go
+    }
+    j.occ.add(c);
+    j.from = from;
+    j.waits.delete(from);
+    c.inside = J;
+    c.insideIdx = c.seg + 1;
+    return "ok";
+  }
+
+  private release(c: Car) {
+    if (c.inside < 0) return;
+    this.junctions.get(c.inside)?.occ.delete(c);
+    c.inside = c.insideIdx = -1;
+  }
+
+  private move(dt: number) {
+    this.clock += dt;
     // group cars by the directed cell segment they are on, sorted by progress
     const bySeg = new Map<string, Car[]>();
     const key = (c: Car, seg: number) => `${c.cells[seg]}>${c.cells[seg + 1]}`;
@@ -201,6 +282,7 @@ export class Traffic {
     const stopped = new Float32Array(GRID * GRID);
     const present = new Float32Array(GRID * GRID);
     const done = new Set<Car>();
+    const waitingSeen = new Set<string>();
     for (const c of this.cars) {
       const list = bySeg.get(key(c, c.seg))!;
       const idx = list.indexOf(c);
@@ -210,7 +292,28 @@ export class Traffic {
         const next = bySeg.get(key(c, c.seg + 1));
         if (next?.length) gap = segLen(c, c.seg) - c.t + next[next.length - 1].t;
       }
-      const target = gap <= GAP_STOP ? 0 : gap >= GAP_FREE ? VMAX : (VMAX * (gap - GAP_STOP)) / (GAP_FREE - GAP_STOP);
+      // stop line before a junction we have not been let into
+      const L0 = segLen(c, c.seg);
+      const J = c.cells[c.seg + 1];
+      if (this.isJunction[J] && c.inside !== J && c.seg + 1 < c.cells.length - 1) {
+        const line = L0 / 2 - 2.5 - c.t;
+        // only the first car in the lane asks (or one following a car already let in)
+        const ahead = idx > 0 ? list[idx - 1] : null;
+        const mayAsk = !ahead || ahead.inside === J;
+        const answer = line < 20 && mayAsk ? this.admit(c, bySeg) : line < 20 ? "turn" : "ok";
+        if (answer !== "ok") {
+          gap = Math.min(gap, line + GAP_STOP);
+          // a car stuck for lack of room ahead does not hold up the other sides
+          if (line < 4 && mayAsk && answer === "turn") {
+            const j = this.junction(J);
+            if (!j.waits.has(c.cells[c.seg])) j.waits.set(c.cells[c.seg], this.clock);
+            waitingSeen.add(`${J}:${c.cells[c.seg]}`);
+          }
+        }
+      }
+      let target = gap <= GAP_STOP ? 0 : gap >= GAP_FREE ? VMAX : (VMAX * (gap - GAP_STOP)) / (GAP_FREE - GAP_STOP);
+      const here = c.t < L0 / 2 ? c.cells[c.seg] : J;
+      if (this.slow[here] > 0) target = Math.min(target, this.slow[here]);
       c.v += Math.max(-8 * dt, Math.min(3 * dt, target - c.v));
       let move = c.v * dt;
       while (move > 0) {
@@ -228,9 +331,14 @@ export class Traffic {
           }
         }
       }
-      if (done.has(c)) continue;
+      if (done.has(c)) {
+        this.release(c);
+        continue;
+      }
       const a = c.pts[c.seg], b = c.pts[c.seg + 1];
       const L = segLen(c, c.seg) || 1;
+      const pathIdx = c.t < L / 2 ? c.seg : c.seg + 1;
+      if (c.inside >= 0 && pathIdx > c.insideIdx) this.release(c);
       c.x = a.x + ((b.x - a.x) * c.t) / L;
       c.z = a.z + ((b.z - a.z) * c.t) / L;
       c.heading = Math.atan2(b.x - a.x, b.z - a.z);
@@ -239,10 +347,13 @@ export class Traffic {
       if (c.v < 1) stopped[cell]++;
     }
     if (done.size) this.cars = this.cars.filter((c) => !done.has(c));
+    // forget approaches where nobody is waiting any more
+    for (const [cell, j] of this.junctions) for (const side of j.waits.keys()) if (!waitingSeen.has(`${cell}:${side}`)) j.waits.delete(side);
     const k = Math.min(1, dt / 20);
     for (let i = 0; i < this.congestion.length; i++) {
       const jam = present[i] ? Math.min(1, stopped[i] / 3) : 0;
       this.congestion[i] += (jam - this.congestion[i]) * k;
+      if (stopped[i] > this.hourPeak[i]) this.hourPeak[i] = stopped[i];
     }
   }
 }

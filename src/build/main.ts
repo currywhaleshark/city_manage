@@ -1,12 +1,14 @@
 import * as THREE from "three";
 import "./build.css";
 import { ZONE_NAMES, type Zone } from "./buildings";
-import { BuildCity, CELL, GRID, cellIndex, worldToCell, zoneMax } from "./city";
+import { BuildCity, CELL, GRID, cellCentre, cellIndex, worldToCell, zoneMax } from "./city";
 import { FACILITY_TYPES, type FacilityKind } from "./facilities";
 import { MOVE_IN, context, demand, growthStatus, satisfaction, stepHour, totals, type HourResult } from "./growth";
 import { BuildRenderer, ZONE_COLORS } from "./render";
 import { clearLocal, loadLocal, saveLocal } from "./save";
 import { Traffic } from "./traffic";
+import { parkingSlowdown } from "./services";
+import { PROBLEM_INFO, PROBLEM_ORDER, ProblemTracker, type ProblemKind } from "./problems";
 import { BuildUI, type Tool } from "./ui";
 
 const SPEEDS = [1, 2, 4];
@@ -33,6 +35,8 @@ class BuildGame {
   private drag: { id: number; start: { x: number; z: number }; end: { x: number; z: number }; sx: number; sy: number; moved: boolean } | null = null;
   private tap: { id: number; x: number; y: number; t: number } | null = null;
   private hoursSinceSave = 0;
+  problems = new ProblemTracker();
+  private pinVec = new THREE.Vector3();
 
   constructor(view: HTMLElement) {
     this.startRoads = countConnected(new BuildCity());
@@ -52,6 +56,7 @@ class BuildGame {
         this.speedIndex = (this.speedIndex + 1) % SPEEDS.length;
         this.refreshClock();
       },
+      openProblem: (kind) => this.openProblem(kind),
       closeLot: () => {
         this.selectLot(null);
         if (this.tool !== "facility") this.renderer.showCoverage(this.city, null);
@@ -60,6 +65,8 @@ class BuildGame {
         clearLocal();
         this.city = new BuildCity();
         this.traffic = new Traffic();
+        this.problems = new ProblemTracker();
+        this.ui.setProblems([]);
         this.selectLot(null);
         this.recompute();
       },
@@ -110,12 +117,17 @@ class BuildGame {
     else if (!hasZone("residential")) html = "2. 🏠 <b>구역</b> 카드에서 <b>주거</b>를 골라 길 옆을 칠해 보세요";
     else if (households === 0) html = "3. ⏳ 첫 집이 지어지길 기다려요. 빠르기 버튼으로 시간을 빨리 보낼 수 있어요";
     else if (jobs === 0) html = "4. 💼 주민이 일할 곳이 필요해요. <b>상업</b>이나 <b>공업</b> 구역을 칠해 보세요";
+    else if (this.unseenProblem()) html = `⚠️ 새 문제: <b>${PROBLEM_INFO[this.unseenProblem()!].title}</b> · 지도 위 ${PROBLEM_INFO[this.unseenProblem()!].emoji} 표시를 눌러 보세요`;
     else if (this.topComplaint()) html = `😐 주민 불만이 있어요: <b>${this.topComplaint()}</b> · 집을 눌러 이유를 보고 🏫 시설로 해결해 보세요`;
     else if (people < 200) html = `🎯 목표: 인구 <b>200명</b> 만들기 · 지금 ${people}명`;
     else if (![...city.lots.values()].some((l) => l.level >= zoneMax(l.zone)))
       html = "🎯 목표: <b>아파트나 큰 빌딩</b> 짓기 · 같은 구역 2×2칸이 필요해요";
     else html = "⭐ 잘했어요! 도시를 자유롭게 키워 보세요";
     this.ui.setGoal(html);
+  }
+
+  private unseenProblem(): ProblemKind | null {
+    return PROBLEM_ORDER.find((k) => this.problems.open.get(k) && !this.problems.open.get(k)!.seen) ?? null;
   }
 
   /** Most common complaint among unhappy homes, if enough homes are unhappy to slow growth. */
@@ -338,19 +350,54 @@ class BuildGame {
     this.ui.tip.hidden = true;
   }
 
+  /** One game hour: growth, services, problem checks, then the next hour's trips. */
+  private hour() {
+    this.result = stepHour(this.city, this.traffic.congestion);
+    this.traffic.slow = parkingSlowdown(this.city.services);
+    const { opened, solved } = this.problems.update(this.city, this.traffic);
+    for (const p of opened) this.result.news.push(`⚠️ 새 문제: ${PROBLEM_INFO[p.kind].title} · 지도 위 ${PROBLEM_INFO[p.kind].emoji} 표시를 눌러 보세요`);
+    for (const k of solved) this.result.news.push(`✅ ${PROBLEM_INFO[k].title} 문제가 나아졌어요`);
+    this.ui.setProblems([...this.problems.open.values()]);
+    this.traffic.planHour(this.city, this.city.hours % 24);
+    this.renderer.showServices(this.city);
+  }
+
+  private openProblem(kind: ProblemKind) {
+    const p = this.problems.open.get(kind);
+    if (!p) return;
+    p.seen = true;
+    this.selectLot(null);
+    this.ui.showProblem(p);
+    this.ui.setProblems([...this.problems.open.values()]);
+    this.refreshHud();
+  }
+
+  /** Keep problem pins over their places on screen. */
+  private placePins() {
+    const rect = this.renderer.renderer.domElement.getBoundingClientRect();
+    const out = new Map<ProblemKind, { x: number; y: number; visible: boolean }>();
+    for (const p of this.problems.open.values()) {
+      const c = cellCentre(p.x, p.z);
+      const v = this.pinVec.set(c.x, p.kind === "river" ? 4 : 14, c.z).project(this.renderer.camera);
+      out.set(p.kind, { x: rect.left + (v.x * 0.5 + 0.5) * rect.width, y: rect.top + (-v.y * 0.5 + 0.5) * rect.height, visible: v.z < 1 && Math.abs(v.x) < 1.05 && Math.abs(v.y) < 1.05 });
+    }
+    this.ui.placePins(out);
+  }
+
   /** Run whole game hours at once (used by tests and the dev console). */
   advance(hours: number) {
     for (let i = 0; i < hours; i++) {
-      this.result = stepHour(this.city, this.traffic.congestion);
-      this.traffic.planHour(this.city, this.city.hours % 24);
+      this.hour();
       for (let k = 0; k < 40; k++) this.traffic.step(this.city, 0.25, (k + 1) / 40);
     }
     this.refreshHud();
     this.renderer.sync(this.city);
+    this.renderer.showServices(this.city);
     this.renderer.updateCars(this.traffic);
     this.renderer.setDaylight((this.city.hours % 24) + this.frac);
     this.refreshClock();
     this.renderer.render();
+    this.placePins();
   }
 
   // ---------- loop ----------
@@ -365,8 +412,7 @@ class BuildGame {
       this.frac += (dt * speed * (night ? 3 : 1)) / SECONDS_PER_HOUR;
       while (this.frac >= 1) {
         this.frac -= 1;
-        this.result = stepHour(this.city, this.traffic.congestion);
-        this.traffic.planHour(this.city, this.city.hours % 24);
+        this.hour();
         for (const n of this.result.news) this.ui.toast(n);
         this.refreshHud();
         if (++this.hoursSinceSave >= 3) {
@@ -381,6 +427,7 @@ class BuildGame {
     this.renderer.setDaylight((this.city.hours % 24) + this.frac);
     this.refreshClock();
     this.renderer.render();
+    this.placePins();
     requestAnimationFrame((t) => this.loop(t));
   }
 }

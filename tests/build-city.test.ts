@@ -220,3 +220,123 @@ test("a save keeps facilities and budget", () => {
   assert.equal(back.facilities.size, 1);
   assert.equal(back.cell(8, 19)!.facility, [...back.facilities.keys()][0]);
 });
+
+// ---------- phase 3: traffic, services, problems ----------
+import { Traffic } from "../src/build/traffic";
+import { updateServices, parkingSlowdown } from "../src/build/services";
+import { ProblemTracker } from "../src/build/problems";
+
+const busyTown = () => {
+  const city = new BuildCity(1);
+  city.budget = 1e6;
+  city.placeRoad(5, 20, 25, 20);
+  city.placeRoad(12, 8, 12, 32);
+  city.placeRoad(20, 8, 20, 32);
+  city.placeRoad(5, 12, 25, 12);
+  city.paintZone(6, 13, 11, 19, "residential");
+  city.paintZone(6, 21, 11, 26, "residential");
+  city.paintZone(13, 13, 19, 17, "commercial");
+  city.paintZone(13, 21, 19, 26, "residential");
+  city.paintZone(21, 21, 25, 30, "industrial");
+  city.placeFacility("school", 13, 18);
+  city.placeFacility("recycling", 21, 8);
+  return city;
+};
+
+test("rush-hour traffic keeps moving: no car is stuck for half a day", () => {
+  const city = busyTown();
+  const traffic = new Traffic();
+  let watched = new Set<object>();
+  for (let h = 1; h <= 24 * 4; h++) {
+    stepHour(city, traffic.congestion);
+    traffic.planHour(city, city.hours % 24);
+    for (let k = 0; k < 40; k++) traffic.step(city, 0.25, (k + 1) / 40);
+    if (h % 12 === 0) {
+      const still = traffic.cars.filter((c) => watched.has(c)).length;
+      assert.equal(still, 0, `${still} cars from 12 hours ago are still on the road (hour ${city.hours})`);
+      watched = new Set(traffic.cars);
+    }
+  }
+  assert.ok(totals(city).households > 100);
+});
+
+test("rubbish piles up without collection and is cleared within a centre's range", () => {
+  const city = new BuildCity();
+  city.placeRoad(5, 20, 15, 20);
+  const house = city.addLot("residential", 8, 19, 1, 3, 0, 9);
+  house.stage = "built";
+  city.hours = 7;
+  for (let i = 0; i < 12; i++) {
+    city.hours++;
+    city.services = updateServices(city);
+  }
+  assert.ok((house.garbage ?? 0) >= 4, `bags ${house.garbage}`);
+  city.placeFacility("recycling", 10, 21);
+  city.hours++;
+  city.services = updateServices(city);
+  assert.equal(house.garbage, 0);
+});
+
+test("factories by the river dirty it downstream; untreated homes add to it", () => {
+  const city = new BuildCity();
+  city.placeRoad(15, 10, 15, 30);
+  for (let z = 10; z <= 12; z++) {
+    const w = city.addLot("industrial", 24, z, 1, 2, 0, 20);
+    w.stage = "built";
+  }
+  const s = updateServices(city);
+  assert.ok(s.river[20] > s.river[5], "dirt flows south");
+  assert.equal(s.river[5], 0, "upstream stays clean");
+});
+
+test("a school over 250 households is crowded", () => {
+  const city = new BuildCity();
+  city.budget = 1e6;
+  city.placeRoad(5, 20, 20, 20);
+  city.placeFacility("school", 8, 21);
+  for (let x = 6; x <= 14; x++) {
+    const l = city.addLot("residential", x, 19, 1, 3, 0, 30);
+    l.stage = "built";
+  }
+  const s = updateServices(city);
+  assert.ok([...s.schoolLoad.values()][0] > 1);
+});
+
+test("busy shops park cars in the street in the daytime, which slows traffic", () => {
+  const city = new BuildCity();
+  city.placeRoad(5, 20, 15, 20);
+  const shop = city.addLot("commercial", 8, 19, 1, 3, 0, 5);
+  shop.stage = "built";
+  city.hours = 24 + 12;
+  const s = updateServices(city);
+  const cell = cellIndex(8, 20);
+  assert.equal(s.parked.get(cell), 3);
+  assert.ok(parkingSlowdown(s)[cell] > 0);
+  city.hours = 24 + 23;
+  assert.equal(updateServices(city).parked.size, 0, "nobody parks at night");
+});
+
+test("a lasting rubbish problem is announced once and reported solved after it is fixed", () => {
+  const city = new BuildCity();
+  city.budget = 1e6;
+  city.placeRoad(5, 20, 15, 20);
+  for (let x = 6; x <= 10; x++) {
+    const l = city.addLot("residential", x, 19, 1, 3, 0, 9);
+    l.stage = "built";
+    l.garbage = 10;
+  }
+  city.hours = 12;
+  const tracker = new ProblemTracker();
+  city.services = updateServices(city);
+  assert.equal(tracker.update(city, null).opened.length, 0, "must last two checks");
+  const second = tracker.update(city, null);
+  assert.deepEqual(second.opened.map((p) => p.kind), ["garbage"]);
+  city.placeFacility("recycling", 11, 21);
+  let solved: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    city.hours++;
+    city.services = updateServices(city);
+    solved = solved.concat(tracker.update(city, null).solved);
+  }
+  assert.deepEqual(solved, ["garbage"]);
+});
