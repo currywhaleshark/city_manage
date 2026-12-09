@@ -108,6 +108,8 @@ export interface Facility {
   z: number;
   size: 1 | 2;
   seed: number;
+  /** Built with a tree screen or a cover agreed at a residents' meeting (no smell next door). */
+  buffer?: boolean;
 }
 
 /** Money rules. */

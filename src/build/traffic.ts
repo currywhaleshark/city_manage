@@ -1,4 +1,5 @@
 import { BuildCity, CELL, DIRS, GATES, GRID, Rng, cellCentre, cellIndex, inGrid } from "./city";
+import { activityAt } from "./community";
 import { SIGNAL_CLEAR, SIGNAL_CYCLE, SIGNAL_SPLIT, type SignalMode } from "./policies";
 
 /**
@@ -62,6 +63,8 @@ export const GIVE_UP = 30;
 interface Place {
   road: number;
   n: number;
+  /** 0..1 strength of a "walk instead of drive" activity around this home. */
+  walk?: number;
 }
 
 export class Traffic {
@@ -109,8 +112,8 @@ export class Traffic {
       if (lot.occupants <= 0) continue;
       const a = city.lotAccess(lot);
       if (!a?.connected) continue;
-      const p = { road: cellIndex(a.x, a.z), n: lot.occupants };
-      if (lot.zone === "residential") homes.push(p);
+      const p: Place = { road: cellIndex(a.x, a.z), n: lot.occupants };
+      if (lot.zone === "residential") homes.push({ ...p, walk: activityAt(city, "walking", { x: lot.x + (lot.size - 1) / 2, z: lot.z + (lot.size - 1) / 2 }) });
       else {
         jobs.push({ road: p.road, n: lot.zone === "commercial" ? p.n * 4 : p.n });
         (lot.zone === "commercial" ? shops : works).push(p);
@@ -119,11 +122,17 @@ export class Traffic {
     const gates = GATES.map((g) => cellIndex(g.x, g.z)).filter((i) => city.cells[i].road);
     const households = homes.reduce((s, h) => s + h.n, 0);
     const trips: { from: number; to: number; kind: CarKind }[] = [];
-    const pick = (list: Place[]) => {
+    const pickPlace = (list: Place[]) => {
       const total = list.reduce((s, p) => s + p.n, 0);
       let r = this.rng.next() * total;
-      for (const p of list) if ((r -= p.n) <= 0) return p.road;
-      return list[list.length - 1]?.road;
+      for (const p of list) if ((r -= p.n) <= 0) return p;
+      return list[list.length - 1];
+    };
+    const pick = (list: Place[]) => pickPlace(list)?.road;
+    /** A home for a trip, or undefined when its people walk this time (residents' activity). */
+    const home = (share: number) => {
+      const h = pickPlace(homes);
+      return h && h.walk && this.rng.next() < h.walk * share ? undefined : h?.road;
     };
     const workplace = () => {
       const local = jobs.reduce((s, j) => s + j.n, 0);
@@ -135,12 +144,12 @@ export class Traffic {
     const back = hour === 17 || hour === 18 ? 0.45 : hour === 16 || hour === 19 ? 0.1 : 0;
     const shopping = hour >= 10 && hour <= 20 ? 0.05 : 0;
     if (homes.length && gates.length) {
-      for (let i = 0; i < Math.round(households * commute); i++) trips.push({ from: pick(homes)!, to: workplace(), kind: 0 });
-      for (let i = 0; i < Math.round(households * back); i++) trips.push({ from: workplace(), to: pick(homes)!, kind: 0 });
+      for (let i = 0; i < Math.round(households * commute); i++) trips.push({ from: home(0.2)!, to: workplace(), kind: 0 });
+      for (let i = 0; i < Math.round(households * back); i++) trips.push({ from: workplace(), to: home(0.2)!, kind: 0 });
       if (shops.length)
         for (let i = 0; i < Math.round(households * shopping); i++) {
-          const home = pick(homes)!, shop = pick(shops)!;
-          trips.push(this.rng.next() < 0.5 ? { from: home, to: shop, kind: 1 } : { from: shop, to: home, kind: 1 });
+          const from = home(0.5)!, shop = pick(shops)!;
+          trips.push(this.rng.next() < 0.5 ? { from, to: shop, kind: 1 } : { from: shop, to: from, kind: 1 });
         }
     }
     // deliveries: works (or the outside) to shops during the day

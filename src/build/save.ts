@@ -2,6 +2,7 @@ import type { Zone } from "./buildings";
 import { BuildCity, GRID, type Lot } from "./city";
 import { COSTS, type Facility } from "./facilities";
 import { emptyPolicies, type SignalMode, type TaxLevel } from "./policies";
+import { emptyCommunity, type CommunityState } from "./community";
 
 /** Saved build-mode city. Cars are not saved; they set off again after loading. */
 export interface BuildSave {
@@ -33,6 +34,8 @@ export interface BuildSave {
     patrols: number[];
     classes: number[];
   };
+  /** Added in phase 5. */
+  community?: Omit<CommunityState, "rebuildHold" | "councils"> & { rebuildHold: [number, number][]; councils: [number, number][] };
 }
 
 const KEY = "our-town-build-v1";
@@ -61,6 +64,11 @@ export function serialize(city: BuildCity): BuildSave {
       signals: [...city.policies.signals],
       patrols: [...city.policies.patrols],
       classes: [...city.policies.classes],
+    },
+    community: {
+      ...city.community,
+      rebuildHold: [...city.community.rebuildHold],
+      councils: [...city.community.councils],
     },
   };
 }
@@ -97,6 +105,10 @@ export function deserialize(data: BuildSave): BuildCity {
   city.policies = p
     ? { ...emptyPolicies(), ...p, signals: new Map(p.signals), patrols: new Set(p.patrols), classes: new Set(p.classes) }
     : emptyPolicies();
+  const c = data.community;
+  city.community = c
+    ? { ...emptyCommunity(), ...structuredClone(c), rebuildHold: new Map(c.rebuildHold), councils: new Map(c.councils) }
+    : emptyCommunity();
   city.markChanged();
   return city;
 }

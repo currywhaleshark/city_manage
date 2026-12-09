@@ -1,5 +1,6 @@
 import { BuildCity, GRID, RIVER, cellIndex } from "./city";
 import { FACILITY_TYPES, SEWAGE_CAPACITY } from "./facilities";
+import { activityAt } from "./community";
 import { CLASSES_EXTRA, PARKING_PLACES, PARKING_RADIUS, PATROL_RADIUS, TRUCK_BAGS, timedStrength } from "./policies";
 
 /**
@@ -64,7 +65,7 @@ export function updateServices(city: BuildCity): Services {
   const centres = facilities.filter((f) => f.kind === "recycling");
   const served = new Map<number, number[]>(); // centre id -> lot ids
   for (const lot of city.lots.values()) {
-    if (hour >= 6 && hour < 22 && lot.occupants > 0) lot.garbage = Math.min(MAX_BAGS, (lot.garbage ?? 0) + lot.occupants * BAGS[lot.zone] * bagRate);
+    if (hour >= 6 && hour < 22 && lot.occupants > 0) lot.garbage = Math.min(MAX_BAGS, (lot.garbage ?? 0) + lot.occupants * BAGS[lot.zone] * bagRate * (1 - 0.3 * activityAt(city, "sorting", lotPoint(lot))));
     let best: number | null = null, bestD = Infinity;
     for (const f of centres) {
       const d = dist(lotPoint(lot), centre(f));
@@ -98,7 +99,7 @@ export function updateServices(city: BuildCity): Services {
   const inflow = new Float32Array(GRID);
   for (const lot of city.lots.values()) {
     const p = lotPoint(lot);
-    if (lot.zone === "residential") inflow[Math.round(p.z)] += lot.occupants * untreated * 0.02;
+    if (lot.zone === "residential") inflow[Math.round(p.z)] += lot.occupants * untreated * 0.02 * (1 - 0.4 * activityAt(city, "waterCare", p));
     else if (lot.zone === "industrial") {
       const toRiver = p.x < RIVER.x0 ? RIVER.x0 - p.x : p.x > RIVER.x1 ? p.x - RIVER.x1 : 0;
       if (toRiver <= 5) inflow[Math.round(p.z)] += lot.occupants * 0.03 * (policy.factoryRule ? 0.25 : 1);

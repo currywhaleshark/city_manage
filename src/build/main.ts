@@ -3,7 +3,17 @@ import "./build.css";
 import { ZONE_NAMES, type Zone } from "./buildings";
 import { BuildCity, CELL, GRID, cellCentre, cellIndex, worldToCell, zoneMax } from "./city";
 import { FACILITY_TYPES, type FacilityKind } from "./facilities";
-import { MOVE_IN, context, demand, growthStatus, satisfaction, stepHour, totals, upkeepParts, type HourResult } from "./growth";
+import { MOVE_IN, context, decideRebuild, demand, growthStatus, satisfaction, stepHour, totals, upkeepParts, type HourResult } from "./growth";
+import {
+  MEETINGS,
+  activityStrength,
+  addTrust,
+  answerActivity,
+  buildWithoutMeeting,
+  decideMeeting,
+  decideVote,
+  needsMeeting,
+} from "./community";
 import { BuildRenderer, ZONE_COLORS } from "./render";
 import { clearLocal, loadLocal, saveLocal } from "./save";
 import { Traffic } from "./traffic";
@@ -51,6 +61,25 @@ class BuildGame {
     this.ui = new BuildUI({
       tool: (tool, zone, facility, policy) => this.setTool(tool, zone, facility, policy),
       policyAction: (id, action) => this.policyAction(id, action),
+      openRebuild: (id) => this.openRebuild(id),
+      decideRebuild: (id, choice) => {
+        const r = decideRebuild(this.city, id, choice);
+        this.ui.toast(r.msg);
+        this.selectLot(null);
+        this.refreshDecisions();
+        this.recompute();
+      },
+      answerActivity: (index, support) => {
+        const r = answerActivity(this.city, index, support);
+        this.ui.toast(r.msg);
+        this.recompute();
+      },
+      decideVote: (alsoFewest) => {
+        const r = decideVote(this.city, alsoFewest, this.traffic.congestion);
+        this.ui.toast(r.msg);
+        this.renderer.showServices(this.city);
+        this.recompute();
+      },
       mapMode: (on) => {
         this.mapOn = on;
         this.renderer.setMapMode(on ? "satisfaction" : "normal", this.result.satisfaction);
@@ -74,12 +103,14 @@ class BuildGame {
         this.traffic = new Traffic();
         this.problems = new ProblemTracker();
         this.ui.setProblems([]);
+        this.refreshDecisions();
         this.selectLot(null);
         this.recompute();
       },
     });
     document.body.appendChild(this.ui.root);
     this.result = this.recompute();
+    this.refreshDecisions();
     this.setTool(null, "residential");
     this.bindInput(this.renderer.renderer.domElement);
     addEventListener("pagehide", () => saveLocal(this.city));
@@ -120,6 +151,13 @@ class BuildGame {
       carParks: facilities.filter((f) => f.kind === "parking").length,
       unpaid: this.city.unpaid,
     });
+    this.ui.setCommunity({
+      state: this.city.community,
+      hours: this.city.hours,
+      people: Math.round(t.households * 2.4),
+      centres: facilities.filter((f) => f.kind === "community").length,
+      strengths: this.city.community.activities.map((a) => activityStrength(this.city, a)),
+    });
     if (this.mapOn) this.renderer.setMapMode("satisfaction", this.result.satisfaction);
     this.refreshGoal(t.households, t.jobs);
     if (this.selected !== null) this.selectLot(this.selected);
@@ -135,6 +173,8 @@ class BuildGame {
     else if (households === 0) html = "3. ⏳ 첫 집이 지어지길 기다려요. 빠르기 버튼으로 시간을 빨리 보낼 수 있어요";
     else if (jobs === 0) html = "4. 💼 주민이 일할 곳이 필요해요. <b>상업</b>이나 <b>공업</b> 구역을 칠해 보세요";
     else if (this.unseenProblem()) html = `⚠️ 새 문제: <b>${PROBLEM_INFO[this.unseenProblem()!].title}</b> · 지도 위 ${PROBLEM_INFO[this.unseenProblem()!].emoji} 표시를 눌러 보세요`;
+    else if (city.community.vote) html = "🗳️ 주민참여예산 투표 결과가 나왔어요 · 🗣️ <b>주민</b> 카드에서 정해 주세요";
+    else if (city.community.rebuilds.length) html = "🏗️ 재건축 제안이 왔어요 · 지도 위 🏗️ 표시를 눌러 이웃의 이야기를 들어 보세요";
     else if (this.topComplaint()) html = `😐 주민 불만이 있어요: <b>${this.topComplaint()}</b> · 집을 눌러 이유를 보고 🏫 시설로 해결해 보세요`;
     else if (people < 200) html = `🎯 목표: 인구 <b>200명</b> 만들기 · 지금 ${people}명`;
     else if (![...city.lots.values()].some((l) => l.level >= zoneMax(l.zone)))
@@ -362,6 +402,7 @@ class BuildGame {
       const kind = this.placedKind();
       const check = city.canPlaceFacility(kind, d.end.x, d.end.z);
       if (!check.ok) this.ui.toast(check.reason!);
+      else if (needsMeeting(kind)) this.askMeeting(kind, d.end.x, d.end.z);
       else {
         city.placeFacility(kind, d.end.x, d.end.z);
         this.ui.toast(`${FACILITY_TYPES[kind].emoji} ${FACILITY_TYPES[kind].name}을(를) 지었어요`);
@@ -388,6 +429,44 @@ class BuildGame {
       city.clearArea(d.start.x, d.start.z, d.end.x, d.end.z);
     }
     this.recompute();
+  }
+
+  /** Big facilities: hold a residents' meeting first, or build without asking. */
+  private askMeeting(kind: "recycling" | "sewage", x: number, z: number) {
+    const m = MEETINGS[kind];
+    const cost = FACILITY_TYPES[kind].cost;
+    const options = [
+      ...m.options.map((o) => ({
+        label: o.label + (o.id === "cancel" ? "" : ` · 💰${cost + o.extraCost}`),
+        effect: `${o.effect}${o.id === "cancel" ? " (신뢰 +2)" : " (회의를 열어서 신뢰 +4)"}`,
+        disabled: o.id !== "cancel" && cost + o.extraCost > this.city.budget,
+      })),
+      { label: `회의 없이 바로 짓기 · 💰${cost}`, effect: "빨리 지을 수 있지만 주민이 서운해해요 (신뢰 −6)" },
+    ];
+    this.ui.openChoice(m.title, m.voices, options, (i) => {
+      if (i === null) return;
+      const f = i < m.options.length ? decideMeeting(this.city, kind, x, z, m.options[i].id) : buildWithoutMeeting(this.city, kind, x, z);
+      if (f) this.ui.toast(`${FACILITY_TYPES[kind].emoji} ${FACILITY_TYPES[kind].name}을(를) 지었어요`);
+      else if (i < m.options.length && m.options[i].id === "cancel") this.ui.toast("🗣️ 다른 곳을 찾아보기로 했어요");
+      this.renderer.showCoverage(this.city, kind);
+      this.recompute();
+    });
+  }
+
+  private openRebuild(id: number) {
+    const p = this.city.community.rebuilds.find((r) => r.id === id);
+    if (!p) return;
+    this.ui.setTool(null);
+    this.selectLot(null);
+    this.ui.showRebuild(p, this.city.hours);
+    this.renderer.select(this.city, null, { x: p.x, z: p.z });
+  }
+
+  /** Pins over rebuild proposals waiting for an answer. */
+  private refreshDecisions() {
+    this.ui.setDecisionPins(
+      this.city.community.rebuilds.map((p) => ({ key: `r${p.id}`, emoji: "🏗️", label: "재건축 제안", onClick: () => this.openRebuild(p.id) })),
+    );
   }
 
   /** Buttons on city-wide policy cards. */
@@ -441,6 +520,12 @@ class BuildGame {
     this.result = stepHour(this.city, this.traffic.congestion);
     this.traffic.slow = parkingSlowdown(this.city.services);
     const { opened, solved } = this.problems.update(this.city, this.traffic);
+    // residents notice whether problems get solved or are left for days
+    for (const k of solved) addTrust(this.city, 2, "✅", `${PROBLEM_INFO[k].title} 문제를 해결했어요`);
+    if (this.city.hours % 24 === 6)
+      for (const p of this.problems.open.values())
+        if (this.city.hours - p.since >= 48) addTrust(this.city, -2, "😟", `${PROBLEM_INFO[p.kind].title} 문제가 이틀 넘게 그대로예요`);
+    this.refreshDecisions();
     for (const p of opened) this.result.news.push(`⚠️ 새 문제: ${PROBLEM_INFO[p.kind].title} · 지도 위 ${PROBLEM_INFO[p.kind].emoji} 표시를 눌러 보세요`);
     for (const k of solved) this.result.news.push(`✅ ${PROBLEM_INFO[k].title} 문제가 나아졌어요`);
     this.ui.setProblems([...this.problems.open.values()]);
@@ -461,6 +546,13 @@ class BuildGame {
   /** Keep problem pins over their places on screen. */
   private placePins() {
     const rect = this.renderer.renderer.domElement.getBoundingClientRect();
+    const spots = new Map<string, { x: number; y: number; visible: boolean }>();
+    for (const p of this.city.community.rebuilds) {
+      const c = cellCentre(p.x + 0.5, p.z + 0.5);
+      const v = this.pinVec.set(c.x, 20, c.z).project(this.renderer.camera);
+      spots.set(`r${p.id}`, { x: rect.left + (v.x * 0.5 + 0.5) * rect.width, y: rect.top + (-v.y * 0.5 + 0.5) * rect.height, visible: v.z < 1 && Math.abs(v.x) < 1.05 && Math.abs(v.y) < 1.05 });
+    }
+    this.ui.placeDecisionPins(spots);
     const out = new Map<ProblemKind, { x: number; y: number; visible: boolean }>();
     for (const p of this.problems.open.values()) {
       const c = cellCentre(p.x, p.z);

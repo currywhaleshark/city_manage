@@ -3,6 +3,23 @@ import { BuildCity, DIRS, GRID, RIVER, cellIndex, singleMax, zoneMax, type Lot }
 import { COSTS, FACILITY_TYPES, SEWAGE_CAPACITY, type FacilityKind } from "./facilities";
 import { updateServices } from "./services";
 import { TAX_LEVELS, policyUpkeep } from "./policies";
+import {
+  ACTIVITY_TYPES,
+  REBUILD_CAPACITY,
+  REBUILD_HOLD,
+  REBUILD_WAIT,
+  VOTE_EVERY,
+  VOTE_PEOPLE,
+  activityAt,
+  addTrust,
+  blockKey,
+  councilDay,
+  decideVote,
+  log,
+  openVote,
+  proposeRebuild,
+  type RebuildChoice,
+} from "./community";
 
 /**
  * Demand, satisfaction and growth of the build mode.
@@ -54,6 +71,12 @@ export const MOVE_OUT = 35;
 export function capacity(zone: Zone, level: number, seed: number) {
   const [a, b] = ZONE_LEVELS[zone][level - 1].capacity;
   return a + (Math.abs(seed) % (b - a + 1));
+}
+
+/** Capacity of a lot, smaller when a rebuild meeting agreed on fewer floors or a garden. */
+export function lotCapacity(lot: Lot) {
+  const c = capacity(lot.zone, lot.level, lot.seed);
+  return lot.rebuild ? Math.round(c * REBUILD_CAPACITY[lot.rebuild]) : c;
 }
 
 export function totals(city: BuildCity): Totals {
@@ -113,7 +136,7 @@ export interface Context {
   /** 0..1 share of stopped cars per road cell, from the traffic model. */
   congestion?: Float32Array;
   /** Working facilities (none while upkeep is unpaid), by kind. */
-  facilities: Record<FacilityKind, { x: number; z: number }[]>;
+  facilities: Record<FacilityKind, { x: number; z: number; buffer?: boolean }[]>;
   /** Share of households whose waste water reaches the river untreated (0..1). */
   untreated: number;
   /** Working schools with their id, for crowding. */
@@ -128,7 +151,7 @@ export function context(city: BuildCity, congestion?: Float32Array): Context {
   if (!city.unpaid)
     for (const f of city.facilities.values()) {
       const c = { x: f.x + (f.size - 1) / 2, z: f.z + (f.size - 1) / 2 };
-      facilities[f.kind].push(c);
+      facilities[f.kind].push({ ...c, buffer: f.buffer });
       if (f.kind === "school") schools.push({ id: f.id, ...c });
     }
   const t = totals(city);
@@ -199,6 +222,14 @@ export function satisfaction(
   }
   const toRiver = p.x < RIVER.x0 ? RIVER.x0 - p.x : p.x > RIVER.x1 ? p.x - RIVER.x1 : 0;
   if (zone === "industrial" && policy.factoryRule && toRiver <= 5) add("🏭", "폐수를 정화하는 비용이 들어요", -6);
+  // trust in the town hall, and the council's market
+  const trust = city.community.trust;
+  if (zone === "residential" && trust >= 70) add("🤝", "시청이 우리 이야기를 들어요", 3);
+  else if (zone === "residential" && trust < 30) add("😠", "시청이 우리 말을 안 들어요", -5);
+  if (zone === "commercial") {
+    const market = Math.round(5 * activityAt(city, "market", p));
+    if (market > 0) add(ACTIVITY_TYPES.market.emoji, "동네 장터로 손님이 늘었어요", market);
+  }
   const within = (list: { x: number; z: number; n: number }[], r: number) =>
     list.reduce((s, q) => s + (dist(p, q) <= r ? q.n : 0), 0);
 
@@ -225,8 +256,13 @@ export function satisfaction(
     if (nearest(f.park) <= FACILITY_TYPES.park.radius) add("🌳", "공원이 가까워요", 8);
     if (nearest(f.library) <= FACILITY_TYPES.library.radius) add("📚", "도서관이 가까워요", 6);
     if (nearest(f.community) <= FACILITY_TYPES.community.radius) add("🏛️", "주민센터가 가까워요", 4);
-    if (nearest(f.recycling) <= 2.5) add("♻️", "자원순환센터 냄새가 나요", -8);
-    if (nearest(f.sewage) <= 2.5) add("💧", "하수처리시설이 가까워요", -6);
+    if (nearest(f.recycling.filter((q) => !q.buffer)) <= 2.5) add("♻️", "자원순환센터 냄새가 나요", -8);
+    if (nearest(f.sewage.filter((q) => !q.buffer)) <= 2.5) add("💧", "하수처리시설이 가까워요", -6);
+    // a small park inside a rebuilt block, agreed at its rebuild meeting
+    let garden = false;
+    for (const l of city.lots.values())
+      if (l.rebuild === "garden" && l.stage === "built" && Math.hypot(l.x + 0.5 - p.x, l.z + 0.5 - p.z) <= 3.5) garden = true;
+    if (garden) add("🌷", "단지 안 공원이 가까워요", 4);
     const river = toRiver;
     const dirt = city.services.river[Math.max(0, Math.min(GRID - 1, Math.round(p.z)))];
     if (river <= 4 && dirt > 0.3) add("🤢", "강에서 냄새가 나요", -Math.round(4 + 12 * dirt));
@@ -322,7 +358,7 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
       lot.progress = 1;
       lot.builtAt = city.hours;
       const before = lot.occupants;
-      lot.occupants = Math.max(lot.occupants, capacity(lot.zone, lot.level, lot.seed));
+      lot.occupants = lot.rebuild ? lotCapacity(lot) : Math.max(lot.occupants, lotCapacity(lot));
       city.lotVersion++;
       if (before === 0 && lot.zone === "residential" && totals(city).households === lot.occupants)
         news.push("🎉 첫 주민이 이사 왔어요!");
@@ -373,27 +409,25 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
     } else {
       const block = mergeBlock(city, lot);
       if (!block || city.rng.next() >= 0.08) continue;
-      let occupants = 0;
-      for (let dz = 0; dz < 2; dz++)
-        for (let dx = 0; dx < 2; dx++) {
-          const id = city.cell(block.x + dx, block.z + dz)!.lot;
-          if (id === null) continue;
-          occupants += city.lots.get(id)!.occupants;
-          city.removeLot(id);
-        }
-      city.addLot(lot.zone, block.x, block.z, 2, zoneMax(lot.zone), BUILD_HOURS.merge, occupants);
-      news.push(`🏗️ ${ZONE_LEVELS[lot.zone][zoneMax(lot.zone) - 1].name} 공사가 시작됐어요!`);
+      // four lots and their neighbours are affected: ask at a rebuild meeting first
+      if (proposeRebuild(city, lot.zone, block.x, block.z))
+        news.push(`🏗️ ${ZONE_LEVELS[lot.zone][zoneMax(lot.zone) - 1].name} 재건축 제안이 왔어요. 지도 위 🏗️ 표시를 눌러 정해 주세요`);
     }
   }
+  news.push(...communityHour(city));
   ctx = context(city, congestion);
   const sats = new Map<number, Satisfaction>();
   for (const lot of city.lots.values()) sats.set(lot.id, satisfaction(city, ctx, lot.zone, lot));
+  // participatory budget: opens every few days once the town is big enough
+  const c = city.community;
+  if (city.hours % 24 === 10 && !c.vote && ctx.totals.households * 2.4 >= VOTE_PEOPLE && city.hours - c.lastVote >= VOTE_EVERY && openVote(city, sats))
+    news.push("🗳️ 주민참여예산 투표가 열렸어요! 🗣️ 주민 카드에서 결과를 보세요");
   // 4. people move out of places they dislike, and back in when things improve
   let leaving = 0;
   for (const lot of city.lots.values()) {
     if (lot.stage !== "built") continue;
     const sat = sats.get(lot.id)!.score;
-    const cap = capacity(lot.zone, lot.level, lot.seed);
+    const cap = lotCapacity(lot);
     if (sat < MOVE_OUT && lot.occupants > 0 && city.rng.next() < 0.12) {
       lot.occupants -= 1;
       leaving++;
@@ -405,6 +439,77 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
   }
   if (leaving && city.hours % 6 === 0) news.push("😟 살기 불편해서 떠나는 사람이 생겼어요. 건물을 눌러 이유를 찾아보세요");
   return { demand: demand(context(city, congestion).totals), satisfaction: sats, news };
+}
+
+/** Start the 2×2 rebuild of a block (after the rebuild meeting). */
+export function startMerge(city: BuildCity, zone: Zone, bx: number, bz: number, rebuild?: "low" | "garden") {
+  let occupants = 0;
+  for (let dz = 0; dz < 2; dz++)
+    for (let dx = 0; dx < 2; dx++) {
+      const id = city.cell(bx + dx, bz + dz)!.lot;
+      if (id === null) continue;
+      occupants += city.lots.get(id)!.occupants;
+      city.removeLot(id);
+    }
+  const lot = city.addLot(zone, bx, bz, 2, zoneMax(zone), BUILD_HOURS.merge, occupants);
+  if (rebuild) lot.rebuild = rebuild;
+  return lot;
+}
+
+/** Is the block of a rebuild proposal still ready to merge? */
+function blockReady(city: BuildCity, zone: Zone, bx: number, bz: number) {
+  for (let dz = 0; dz < 2; dz++)
+    for (let dx = 0; dx < 2; dx++) {
+      const id = city.cell(bx + dx, bz + dz)?.lot;
+      if (id == null) continue;
+      const lot = city.lots.get(id)!;
+      if (lot.zone !== zone || lot.size !== 1) return false;
+      return !!mergeBlock(city, lot) && mergeBlock(city, lot)!.x === bx && mergeBlock(city, lot)!.z === bz;
+    }
+  return false;
+}
+
+/** The student's choice at a rebuild meeting. */
+export function decideRebuild(city: BuildCity, id: number, choice: RebuildChoice): { ok: boolean; msg: string } {
+  const c = city.community;
+  const p = c.rebuilds.find((r) => r.id === id);
+  if (!p) return { ok: false, msg: "이미 정한 제안이에요" };
+  c.rebuilds = c.rebuilds.filter((r) => r.id !== id);
+  const name = ZONE_LEVELS[p.zone][zoneMax(p.zone) - 1].name;
+  if (choice === "later") {
+    c.rebuildHold.set(blockKey(p.x, p.z), city.hours + REBUILD_HOLD);
+    log(city, "⏸️", `${name} 재건축을 미뤘어요`);
+    return { ok: true, msg: "⏸️ 이번에는 미뤘어요" };
+  }
+  if (!blockReady(city, p.zone, p.x, p.z)) return { ok: false, msg: "그사이 땅이 바뀌어서 합칠 수 없어요" };
+  startMerge(city, p.zone, p.x, p.z, choice === "go" ? undefined : choice);
+  if (choice === "go") addTrust(city, -3, "🏗️", `반대 의견이 있었지만 ${name} 재건축을 그대로 진행했어요`);
+  else addTrust(city, 2, "🏗️", `${name} 재건축을 ${choice === "low" ? "층수를 낮춰" : "단지 안 공원을 두고"} 진행했어요`);
+  return { ok: true, msg: `🏗️ ${name} 공사가 시작됐어요!` };
+}
+
+/** Hourly upkeep of participation: undecided rebuilds are put off, councils meet each morning, votes close. */
+function communityHour(city: BuildCity): string[] {
+  const news: string[] = [];
+  const c = city.community;
+  for (const p of [...c.rebuilds]) {
+    if (!blockReady(city, p.zone, p.x, p.z)) {
+      c.rebuilds = c.rebuilds.filter((r) => r !== p);
+      continue;
+    }
+    if (city.hours - p.since >= REBUILD_WAIT) {
+      c.rebuilds = c.rebuilds.filter((r) => r !== p);
+      c.rebuildHold.set(blockKey(p.x, p.z), city.hours + REBUILD_HOLD);
+      addTrust(city, -1, "⏸️", "재건축 제안에 답하지 않아 미뤄졌어요");
+    }
+  }
+  for (const [k, until] of c.rebuildHold) if (until <= city.hours) c.rebuildHold.delete(k);
+  if (city.hours % 24 === 6) news.push(...councilDay(city));
+  if (c.vote && city.hours - c.vote.opened >= 24) {
+    const r = decideVote(city, false);
+    news.push(r.ok ? "🗳️ 시간이 지나 주민참여예산을 투표 결과대로 했어요" : "🗳️ 주민참여예산을 하지 못하고 투표가 끝났어요");
+  }
+  return news;
 }
 
 /** Daily upkeep split into facilities, roads and policies. */

@@ -12,7 +12,8 @@ const TRUNK = 0x7a5a3c;
 
 /**
  * Building for a public facility; the street side faces +Z like zone buildings.
- * `extra` adds the classroom wing a school gets from the "more classrooms" policy.
+ * `extra` adds the classroom wing a school gets from the "more classrooms" policy, the tree
+ * screen around a recycling centre or the covers on a sewage works agreed at a meeting.
  */
 export function createFacility(kind: FacilityKind, seed: number, extra = false): GeneratedBuilding {
   const rng = lotRandom(seed * 7 + kind.length);
@@ -106,6 +107,7 @@ export function createFacility(kind: FacilityKind, seed: number, extra = false):
     s.box(2.6, 2.6, 5.2, 5.8, base, 4.4, 0x3e9b5a); // garbage truck body
     s.box(2.6, 2.2, 1.6, 5.8, base, 7.6, WHITE);
     s.box(1.6, 0.8, 0.05, -1, base + 7.2, 0.95, WHITE);
+    if (extra) for (let i = 0; i < 7; i++) for (const side of [-1, 1]) s.tree(side * 7.4, -7 + i * 2.3, 0.6, TRUNK, LEAVES[(i + (side > 0 ? 1 : 0)) % 3]);
     height = 8;
   } else if (kind === "parking") {
     // shared car park: asphalt, white bays, a few cars and a P sign
@@ -138,6 +140,7 @@ export function createFacility(kind: FacilityKind, seed: number, extra = false):
       s.cylinder(3.0, 1.4, x, base, z, CONCRETE, 16);
       s.cylinder(2.7, 1.45, x, base, z, 0x6fa8c4, 16);
       s.box(5.6, 0.2, 0.4, x, base + 1.6, z, 0x8a9096); // bridge over tank
+      if (extra) s.cylinder(3.1, 0.3, x, base + 1.9, z, 0x7f9a6a, 16); // green cover
     }
     s.box(4.8, 4.4, 4, -3.6, base, 3.6, 0xe8e6e0);
     s.windowRow("front", 4.8, 3, 5.62, base + 1.8, 0.9, 1.0, GLASS, -3.6);

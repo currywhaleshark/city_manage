@@ -17,7 +17,37 @@ import {
   type TaxLevel,
 } from "./policies";
 
-export type Tool = "road" | "zone" | "clear" | "facility" | "policy" | null;
+import {
+  ACTIVITY_TYPES,
+  COUNCIL_TRUST,
+  REBUILD_OPTIONS,
+  REBUILD_VOICES,
+  REBUILD_WAIT,
+  VOTE_PEOPLE,
+  voteResult,
+  type CommunityState,
+  type RebuildChoice,
+  type RebuildProposal,
+} from "./community";
+
+export type Tool = "road" | "zone" | "clear" | "facility" | "policy" | "people" | null;
+
+/** What the residents panel needs. */
+export interface CommunityView {
+  state: CommunityState;
+  hours: number;
+  people: number;
+  /** Community centres built (a council needs one). */
+  centres: number;
+  /** activityStrength for each activity, same order. */
+  strengths: number[];
+}
+
+export interface ChoiceOption {
+  label: string;
+  effect: string;
+  disabled?: boolean;
+}
 
 /** Button actions on a policy card that are not placed on the map. */
 export type PolicyAction = "on" | "off" | "run" | "more" | "less" | TaxLevel;
@@ -44,6 +74,10 @@ export interface BudgetInfo {
 export interface UIHandlers {
   tool(tool: Tool, zone: Zone, facility: FacilityKind, policy: PolicyId | null): void;
   policyAction(id: PolicyId, action: PolicyAction): void;
+  openRebuild(id: number): void;
+  decideRebuild(id: number, choice: RebuildChoice): void;
+  answerActivity(index: number, support: boolean): void;
+  decideVote(alsoFewest: boolean): void;
   mapMode(on: boolean): void;
   pause(): void;
   speed(): void;
@@ -71,6 +105,7 @@ const HINTS: Record<Exclude<Tool, null>, string> = {
   clear: "끌어서 고른 곳의 길·구역·건물을 지워요. 쓴 돈은 돌아오지 않아요.",
   facility: "길에 붙은 곳에 손가락을 대고 움직여 자리를 고른 뒤 떼면 지어져요. 동그라미는 시설이 돕는 범위예요.",
   policy: "문제에 맞는 정책 카드를 골라 보세요. 카드마다 좋은 점과 아쉬운 점이 있어요.",
+  people: "",
 };
 
 export class BuildUI {
@@ -98,6 +133,11 @@ export class BuildUI {
   private policyView: PolicyView | null = null;
   /** Problem kinds open now, to mark their policy tabs. */
   private openKinds = new Set<ProblemKind>();
+  private panel = el("div", "b-panel");
+  private communityView: CommunityView | null = null;
+  private trustEl = el("div", "b-trust");
+  private decisionPins = new Map<string, HTMLButtonElement>();
+  private peopleCard: HTMLElement | null = null;
   private budgetNote = el("div", "b-budget");
   private mapBtn = el("button", "b-map", "🗺️ 만족도 지도");
   private mapOn = false;
@@ -143,7 +183,7 @@ export class BuildUI {
       h.mapMode(this.mapOn);
     };
     this.legend.hidden = true;
-    board.append(title, this.stats, this.budgetNote, demand, this.demandNote, this.mapBtn);
+    board.append(title, this.stats, this.trustEl, this.budgetNote, demand, this.demandNote, this.mapBtn);
 
     // 도구 카드
     const tools: { id: Tool | "locked"; emoji: string; name: string }[] = [
@@ -152,11 +192,12 @@ export class BuildUI {
       { id: "clear", emoji: "🧹", name: "지우기" },
       { id: "facility", emoji: "🏫", name: "시설" },
       { id: "policy", emoji: "📜", name: "정책" },
-      { id: "locked", emoji: "🗣️", name: "주민" },
+      { id: "people", emoji: "🗣️", name: "주민" },
     ];
     for (const t of tools) {
       const b = el("button", "b-card" + (t.id === "locked" ? " locked" : ""), `<span class="emoji">${t.emoji}</span>${t.name}`);
       b.dataset.tool = String(t.id);
+      if (t.id === "people") this.peopleCard = b;
       b.onclick = () => {
         if (t.id === "locked") return this.toast(`${t.name}은(는) 다음 단계에서 열려요`);
         this.setTool(this.current === t.id ? null : (t.id as Tool));
@@ -175,7 +216,8 @@ export class BuildUI {
 
     this.tip.hidden = true;
     const rotate = el("div", "b-rotate", "📱↻<br />패드를 가로로 돌려 주세요");
-    this.root.append(this.pins, board, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, clock, this.toastEl, this.tip, rotate);
+    this.panel.hidden = true;
+    this.root.append(this.pins, board, this.panel, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, clock, this.toastEl, this.tip, rotate);
   }
 
   setTool(tool: Tool, zone = this.zone, facility = this.facility) {
@@ -187,7 +229,14 @@ export class BuildUI {
     this.hand.innerHTML = "";
     this.hand.className = "b-hand" + (tool === "policy" ? " policy" : "");
     this.hand.hidden = tool !== "zone" && tool !== "facility" && tool !== "policy";
+    this.panel.hidden = tool !== "people";
     if (tool === "policy") return this.renderPolicies();
+    if (tool === "people") {
+      this.hint.hidden = true;
+      this.renderCommunity();
+      this.h.tool(tool, zone, facility, null);
+      return;
+    }
     if (tool === "facility")
       for (const kind of FACILITY_ORDER) {
         const t = FACILITY_TYPES[kind];
@@ -212,6 +261,225 @@ export class BuildUI {
     this.hint.hidden = !tool;
     if (tool) this.hint.textContent = tool === "facility" ? `${FACILITY_TYPES[facility].help} ${HINTS.facility}` : HINTS[tool];
     this.h.tool(tool, zone, facility, null);
+  }
+
+  setCommunity(view: CommunityView) {
+    this.communityView = view;
+    const t = view.state.trust;
+    const face = t >= 70 ? "😊" : t >= 40 ? "🙂" : "😟";
+    this.trustEl.innerHTML = `<span>🤝 주민 신뢰</span><span class="bar"><i style="width:${t}%"></i></span><b>${face} ${t}</b>`;
+    const waiting = view.state.rebuilds.length + view.state.activities.filter((a) => !a.answered).length + (view.state.vote ? 1 : 0);
+    if (this.peopleCard) this.peopleCard.dataset.count = waiting ? String(waiting) : "";
+    if (this.current === "people") this.renderCommunity();
+  }
+
+  /** Residents panel: trust, decisions waiting, the council and its activities, the town notebook. */
+  private renderCommunity() {
+    const v = this.communityView;
+    if (!v) return;
+    const c = v.state;
+    this.panel.innerHTML = "";
+    const close = el("button", "close", "×");
+    close.setAttribute("aria-label", "닫기");
+    close.onclick = () => this.setTool(null);
+    const head = el("h2", "", "🗣️ 주민과 함께");
+    this.panel.append(close, head);
+    const t = c.trust;
+    this.panel.appendChild(
+      el(
+        "div",
+        "trust",
+        `<div class="row"><b>🤝 주민 신뢰 ${t}</b><span class="bar"><i style="width:${t}%"></i></span></div>` +
+          `<small>주민 회의를 열고, 제안에 답하고, 문제를 해결하면 올라요. 묻지 않고 큰 결정을 하거나 문제를 오래 두면 내려가요.${
+            t >= 70 ? " 지금은 주민이 시청을 믿어서 집 만족도가 조금 올라가요." : t < 30 ? " 지금은 주민이 시청을 믿지 못해 집 만족도가 내려가요." : ""
+          }</small>`,
+      ),
+    );
+    // decisions waiting
+    const sec = (title: string) => {
+      const s = el("section", "", `<h3>${title}</h3>`);
+      this.panel.appendChild(s);
+      return s;
+    };
+    const todo = sec("📝 기다리는 결정");
+    let any = false;
+    if (c.vote) {
+      any = true;
+      const b = el("button", "item", `🗳️ <b>주민참여예산 투표 결과</b><small>주민이 고른 일을 할지 정해요</small>`);
+      b.onclick = () => this.openVote();
+      todo.appendChild(b);
+    }
+    for (const p of c.rebuilds) {
+      any = true;
+      const left = Math.max(0, REBUILD_WAIT - (v.hours - p.since));
+      const b = el("button", "item", `🏗️ <b>${ZONE_LEVELS[p.zone][ZONE_LEVELS[p.zone].length - 1].name} 재건축 제안</b><small>${left}시간 안에 정하지 않으면 미뤄져요</small>`);
+      b.onclick = () => this.h.openRebuild(p.id);
+      todo.appendChild(b);
+    }
+    c.activities.forEach((a, i) => {
+      if (a.answered) return;
+      any = true;
+      const at = ACTIVITY_TYPES[a.kind];
+      const box = el("div", "item ask", `${at.emoji} <b>주민자치회: “${at.name}을(를) 시작했어요. 도와주실래요?”</b><small>${at.text}</small>`);
+      const row = el("div", "row");
+      const yes = el("button", "primary", "홍보비 지원 💰40");
+      yes.onclick = () => this.h.answerActivity(i, true);
+      const cheer = el("button", "", "응원하기");
+      cheer.onclick = () => this.h.answerActivity(i, false);
+      row.append(yes, cheer);
+      box.appendChild(row);
+      todo.appendChild(box);
+    });
+    if (!any) todo.appendChild(el("small", "", "지금은 기다리는 결정이 없어요."));
+    // council
+    const council = sec("🏛️ 주민자치회");
+    if (!v.centres) council.appendChild(el("small", "", `🏛️ 주민센터를 짓고 주민 신뢰가 ${COUNCIL_TRUST} 이상이면 주민이 스스로 자치회를 만들어요.`));
+    else if (!c.councils.size) council.appendChild(el("small", "", `주민 신뢰가 ${COUNCIL_TRUST} 이상이 되면 주민센터에 자치회가 생겨요. (지금 ${t})`));
+    else {
+      council.appendChild(el("small", "", "자치회는 시청 돈 없이도 스스로 활동을 골라 해요. 시청이 지원하면 더 많은 주민이 함께해요. 자치회가 할 수 없는 일(수거차, 하수처리시설)은 시청 몫이에요."));
+      c.activities.forEach((a, i) => {
+        const at = ACTIVITY_TYPES[a.kind];
+        const pct = Math.round((v.strengths[i] ?? 0) * 100);
+        council.appendChild(
+          el(
+            "div",
+            "activity",
+            `<div class="row"><b>${at.emoji} ${at.name}</b><span class="tag">${a.supported ? "시청 지원" : "주민끼리"}</span></div>` +
+              `<div class="row"><span>참여·효과</span><span class="bar"><i style="width:${pct}%"></i></span><b>${pct}%</b></div>` +
+              `<small>🙋 ${at.roles}<br />⚠️ ${at.limit}</small>`,
+          ),
+        );
+      });
+      if (!c.activities.length) council.appendChild(el("small", "", "내일 아침 자치회가 새 활동을 정해요."));
+    }
+    // participatory budget
+    const vote = sec("🗳️ 주민참여예산");
+    vote.appendChild(
+      el("small", "", v.people >= VOTE_PEOPLE ? "사흘마다 오전 10시에 동네마다 하고 싶은 일을 내고 주민이 투표해요." : `인구가 ${VOTE_PEOPLE}명이 되면 열려요. (지금 ${v.people}명)`),
+    );
+    // notebook
+    const book = sec("📓 동네 수첩");
+    if (!c.log.length) book.appendChild(el("small", "", "아직 적힌 일이 없어요."));
+    for (const e of c.log.slice(0, 8)) book.appendChild(el("div", "log", `<span>${Math.floor(e.hour / 24) + 1}일 ${e.hour % 24}시</span> ${e.icon} ${e.text}`));
+  }
+
+  /** A choice with voices (meetings before big facilities). */
+  openChoice(title: string, voices: { who: string; text: string }[], options: ChoiceOption[], pick: (index: number | null) => void) {
+    const modal = el("div", "b-modal b-meeting");
+    const box = el("div", "", `<h2>${title}</h2><p class="lead">🗣️ 주민 회의에서 나온 이야기</p>` + voices.map((v) => `<div class="voice"><b>${v.who}</b> “${v.text}”</div>`).join(""));
+    const list = el("div", "options");
+    options.forEach((o, i) => {
+      const b = el("button", "option", `<b>${o.label}</b><small>${o.effect}</small>`);
+      b.disabled = !!o.disabled;
+      b.onclick = () => {
+        modal.remove();
+        pick(i);
+      };
+      list.appendChild(b);
+    });
+    const cancel = el("button", "plain", "닫기 (짓지 않기)");
+    cancel.onclick = () => {
+      modal.remove();
+      pick(null);
+    };
+    box.append(list, cancel);
+    modal.appendChild(box);
+    this.root.appendChild(modal);
+  }
+
+  /** Rebuild meeting note for a proposal. */
+  showRebuild(p: RebuildProposal, hours: number) {
+    const name = ZONE_LEVELS[p.zone][ZONE_LEVELS[p.zone].length - 1].name;
+    const left = Math.max(0, REBUILD_WAIT - (hours - p.since));
+    this.showText(
+      `🏗️ ${name} 재건축 제안`,
+      `<div class="fact">네 칸을 합쳐 큰 건물을 지으려고 해요. ${left}시간 안에 정하지 않으면 미뤄져요.</div>` +
+        REBUILD_VOICES[p.zone].map((v) => `<div class="voice"><b>${v.who}</b> “${v.text}”</div>`).join(""),
+    );
+    const list = el("div", "options");
+    for (const o of REBUILD_OPTIONS) {
+      const b = el("button", "option", `<b>${o.label}</b><small>${o.effect}</small>`);
+      b.onclick = () => this.h.decideRebuild(p.id, o.id);
+      list.appendChild(b);
+    }
+    this.note.appendChild(list);
+  }
+
+  /** Participatory budget results. */
+  openVote() {
+    const vote = this.communityView?.state.vote;
+    if (!vote) return;
+    const total = vote.proposals.reduce((s, p) => s + p.votes, 0) || 1;
+    const { winner, fewest } = voteResult(vote);
+    const modal = el("div", "b-modal b-meeting");
+    const rows = [...vote.proposals]
+      .sort((a, b) => b.votes - a.votes)
+      .map(
+        (p) =>
+          `<div class="proposal${p === winner ? " win" : ""}"><div class="row"><b>${p.title}</b><span>${p.area.name} 제안 · 💰${p.cost}</span></div>` +
+          `<div class="row"><span class="bar"><i style="width:${Math.round((p.votes / total) * 100)}%"></i></span><b>${p.votes}표</b></div>` +
+          `<small>“${p.because}”</small></div>`,
+      )
+      .join("");
+    const box = el(
+      "div",
+      "",
+      `<h2>🗳️ 주민참여예산 투표 결과</h2><p class="lead">동네마다 하고 싶은 일을 내고, 주민이 자기 동네의 불편에 따라 투표했어요.</p>${rows}` +
+        (fewest !== winner
+          ? `<p class="minority">🤔 표가 가장 적은 <b>${fewest.area.name}</b>은 사는 사람이 적어서 표가 적어요. 그 동네의 불편: “${fewest.because}”</p>`
+          : ""),
+    );
+    const list = el("div", "options");
+    const go = el("button", "option", `<b>결과대로 하기</b><small>${winner.title} · 💰${winner.cost}</small>`);
+    go.onclick = () => {
+      modal.remove();
+      this.h.decideVote(false);
+    };
+    list.appendChild(go);
+    if (fewest !== winner) {
+      const both = el("button", "option", `<b>표가 적은 제안도 함께 하기</b><small>${fewest.title}까지 · 💰${winner.cost + fewest.cost}</small>`);
+      both.disabled = winner.cost + fewest.cost > this.budget;
+      both.onclick = () => {
+        modal.remove();
+        this.h.decideVote(true);
+      };
+      list.appendChild(both);
+    }
+    const later = el("button", "plain", "나중에 정하기");
+    later.onclick = () => modal.remove();
+    box.append(list, later);
+    modal.appendChild(box);
+    modal.onclick = (e) => e.target === modal && modal.remove();
+    this.root.appendChild(modal);
+  }
+
+  /** Map pins for decisions waiting (rebuild proposals). Positions set by placeDecisionPins. */
+  setDecisionPins(list: { key: string; emoji: string; label: string; onClick: () => void }[]) {
+    const keep = new Set(list.map((p) => p.key));
+    for (const [k, pin] of this.decisionPins)
+      if (!keep.has(k)) {
+        pin.remove();
+        this.decisionPins.delete(k);
+      }
+    for (const p of list) {
+      if (this.decisionPins.has(p.key)) continue;
+      const pin = el("button", "b-pin decide", `${p.emoji}<b>?</b>`);
+      pin.setAttribute("aria-label", p.label);
+      pin.onclick = p.onClick;
+      this.pins.appendChild(pin);
+      this.decisionPins.set(p.key, pin);
+    }
+  }
+
+  placeDecisionPins(positions: Map<string, { x: number; y: number; visible: boolean }>) {
+    for (const [k, pin] of this.decisionPins) {
+      const p = positions.get(k);
+      pin.hidden = !p?.visible;
+      if (p) {
+        pin.style.left = `${p.x}px`;
+        pin.style.top = `${p.y}px`;
+      }
+    }
   }
 
   /** Open the policy cards on a group (e.g. from a problem note). */

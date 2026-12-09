@@ -378,7 +378,7 @@ export class BuildRenderer {
       }
     for (const f of city.facilities.values()) {
       const dir = city.facilityAccess(f)?.dir ?? 2;
-      const extra = city.policies.classes.has(f.id);
+      const extra = city.policies.classes.has(f.id) || !!f.buffer;
       const key = `${f.kind}${dir}${extra}`;
       const old = this.facilityMeshes.get(f.id);
       const material = this.mapMode === "satisfaction" ? this.neutralMaterial : city.unpaid ? this.vacantMaterial : this.buildingMaterial;

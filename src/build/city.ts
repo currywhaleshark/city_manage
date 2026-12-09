@@ -3,6 +3,7 @@ import { CELL } from "./buildings/shapes";
 import { COSTS, FACILITY_TYPES, type Facility, type FacilityKind } from "./facilities";
 import { emptyServices, type Services } from "./services";
 import { emptyPolicies, type PolicyState } from "./policies";
+import { emptyCommunity, type CommunityState } from "./community";
 
 /**
  * State of a city the student builds from empty land: a square grid of cells,
@@ -64,6 +65,8 @@ export interface Lot {
   occupants: number;
   /** Rubbish bags waiting at the kerb (phase 3). */
   garbage?: number;
+  /** Condition agreed at a rebuild meeting (phase 5). */
+  rebuild?: "low" | "garden";
 }
 
 export const cellIndex = (x: number, z: number) => z * GRID + x;
@@ -111,6 +114,8 @@ export class BuildCity {
   lastUpkeep = 0;
   /** Policies in force (phase 4). */
   policies: PolicyState = emptyPolicies();
+  /** Trust, meetings, the residents' council and the participatory budget (phase 5). */
+  community: CommunityState = emptyCommunity();
   /** Game time in hours since the city was founded (day 1, 07:00 = 7). */
   hours = 7;
   rng: Rng;
