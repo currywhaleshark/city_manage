@@ -3,13 +3,15 @@ import "./build.css";
 import { ZONE_NAMES, type Zone } from "./buildings";
 import { BuildCity, CELL, GRID, cellCentre, cellIndex, worldToCell, zoneMax } from "./city";
 import { FACILITY_TYPES, type FacilityKind } from "./facilities";
-import { MOVE_IN, context, demand, growthStatus, satisfaction, stepHour, totals, type HourResult } from "./growth";
+import { MOVE_IN, context, demand, growthStatus, satisfaction, stepHour, totals, upkeepParts, type HourResult } from "./growth";
 import { BuildRenderer, ZONE_COLORS } from "./render";
 import { clearLocal, loadLocal, saveLocal } from "./save";
 import { Traffic } from "./traffic";
-import { parkingSlowdown } from "./services";
+import { parkingSlowdown, updateServices } from "./services";
 import { PROBLEM_INFO, PROBLEM_ORDER, ProblemTracker, type ProblemKind } from "./problems";
-import { BuildUI, type Tool } from "./ui";
+import { BuildUI, type PolicyAction, type Tool } from "./ui";
+import { PATROL_RADIUS, POLICY_TYPES, type PolicyId } from "./policies";
+import { changeTrucks, runOnce, setTax, setToggle, tapClasses, tapPatrol, tapSignal, type PolicyResult } from "./policy-actions";
 
 const SPEEDS = [1, 2, 4];
 /** Real seconds per game hour at 1×. Night hours pass three times faster. */
@@ -28,6 +30,8 @@ class BuildGame {
   tool: Tool = null;
   zone: Zone = "residential";
   facility: FacilityKind = "park";
+  /** Policy being placed on the map (signal, patrol, car park, classes), if any. */
+  policy: PolicyId | null = null;
   mapOn = false;
   selected: number | null = null;
   private startRoads: number;
@@ -35,6 +39,8 @@ class BuildGame {
   private drag: { id: number; start: { x: number; z: number }; end: { x: number; z: number }; sx: number; sy: number; moved: boolean } | null = null;
   private tap: { id: number; x: number; y: number; t: number } | null = null;
   private hoursSinceSave = 0;
+  /** True while one finger builds or places rather than moving the map. */
+  private placing = false;
   problems = new ProblemTracker();
   private pinVec = new THREE.Vector3();
 
@@ -43,7 +49,8 @@ class BuildGame {
     this.city = loadLocal() ?? new BuildCity();
     this.renderer = new BuildRenderer(view);
     this.ui = new BuildUI({
-      tool: (tool, zone, facility) => this.setTool(tool, zone, facility),
+      tool: (tool, zone, facility, policy) => this.setTool(tool, zone, facility, policy),
+      policyAction: (id, action) => this.policyAction(id, action),
       mapMode: (on) => {
         this.mapOn = on;
         this.renderer.setMapMode(on ? "satisfaction" : "normal", this.result.satisfaction);
@@ -97,10 +104,20 @@ class BuildGame {
       .filter(([id]) => this.city.lots.get(id)?.zone === "residential" && (this.city.lots.get(id)?.occupants ?? 0) > 0)
       .map(([, s]) => s.score);
     const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null;
+    const parts = upkeepParts(this.city);
     this.ui.update(t, this.result.demand, avg, {
       budget: this.city.budget,
       income: this.city.lastIncome,
       upkeep: this.city.lastUpkeep,
+      unpaid: this.city.unpaid,
+      parts,
+    });
+    const facilities = [...this.city.facilities.values()];
+    this.ui.setPolicyView({
+      state: this.city.policies,
+      hours: this.city.hours,
+      centres: facilities.filter((f) => f.kind === "recycling").length,
+      carParks: facilities.filter((f) => f.kind === "parking").length,
       unpaid: this.city.unpaid,
     });
     if (this.mapOn) this.renderer.setMapMode("satisfaction", this.result.satisfaction);
@@ -151,15 +168,20 @@ class BuildGame {
     this.ui.setClock(this.city.hours + this.frac, this.paused, SPEEDS[this.speedIndex]);
   }
 
-  private setTool(tool: Tool, zone: Zone, facility: FacilityKind = this.facility) {
+  private setTool(tool: Tool, zone: Zone, facility: FacilityKind = this.facility, policy: PolicyId | null = null) {
     this.tool = tool;
     this.zone = zone;
     this.facility = facility;
+    this.policy = tool === "policy" ? policy : null;
+    // map taps only build while a placed policy is chosen
+    if (tool === "policy" && !policy) tool = null;
     this.renderer.showGrid(tool !== null);
-    this.renderer.showCoverage(this.city, tool === "facility" ? facility : null);
+    this.renderer.showCoverage(this.city, tool === "facility" ? facility : this.policy === "parkingLot" ? "parking" : null);
+    this.showPolicyMarks();
     const c = this.renderer.controls;
     // with a tool, one finger builds and two fingers move the map; without, one finger pans
     c.touches.ONE = tool ? (null as unknown as THREE.TOUCH) : THREE.TOUCH.PAN;
+    this.placing = tool !== null;
     c.touches.TWO = THREE.TOUCH.DOLLY_ROTATE;
     c.mouseButtons.LEFT = tool ? (null as unknown as THREE.MOUSE) : THREE.MOUSE.PAN;
     c.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
@@ -226,8 +248,8 @@ class BuildGame {
       }
       if (e.pointerType === "mouse" && e.button !== 0) return;
       this.tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
-      if (!this.tool) return;
-      const cell = this.tool === "facility" ? this.facilitySpot(e.clientX, e.clientY) : this.renderer.pick(e.clientX, e.clientY);
+      if (!this.placing) return;
+      const cell = this.placesFacility() ? this.facilitySpot(e.clientX, e.clientY) : this.renderer.pick(e.clientX, e.clientY);
       if (!cell) return;
       canvas.setPointerCapture(e.pointerId);
       this.drag = { id: e.pointerId, start: cell, end: cell, sx: e.clientX, sy: e.clientY, moved: false };
@@ -236,7 +258,7 @@ class BuildGame {
     canvas.addEventListener("pointermove", (e) => {
       if (this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (!this.drag || this.drag.id !== e.pointerId) return;
-      const cell = this.tool === "facility" ? this.facilitySpot(e.clientX, e.clientY) : this.renderer.pick(e.clientX, e.clientY);
+      const cell = this.placesFacility() ? this.facilitySpot(e.clientX, e.clientY) : this.renderer.pick(e.clientX, e.clientY);
       if (cell) this.drag.end = cell;
       if (Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy) > 6) this.drag.moved = true;
       this.updatePreview(e.clientX, e.clientY);
@@ -246,7 +268,7 @@ class BuildGame {
       if (this.drag && this.drag.id === e.pointerId) {
         this.applyDrag();
         this.cancelDrag();
-      } else if (this.tap && this.tap.id === e.pointerId && !this.tool) {
+      } else if (this.tap && this.tap.id === e.pointerId && !this.placing) {
         const quick = performance.now() - this.tap.t < 500;
         const still = Math.hypot(e.clientX - this.tap.x, e.clientY - this.tap.y) < 10;
         if (quick && still) {
@@ -266,9 +288,18 @@ class BuildGame {
     });
   }
 
+  /** The car park card places a facility like the facility tool does. */
+  private placesFacility() {
+    return this.tool === "facility" || this.policy === "parkingLot";
+  }
+
+  private placedKind(): FacilityKind {
+    return this.policy === "parkingLot" ? "parking" : this.facility;
+  }
+
   /** Top-left cell of a facility centred under the finger. */
   private facilitySpot(px: number, py: number) {
-    const size = FACILITY_TYPES[this.facility].size;
+    const size = FACILITY_TYPES[this.placedKind()].size;
     const p = this.renderer.pickPoint(px, py);
     if (!p) return null;
     return worldToCell(p.x - ((size - 1) * CELL) / 2, p.z - ((size - 1) * CELL) / 2);
@@ -277,7 +308,8 @@ class BuildGame {
   private dragCells() {
     const d = this.drag!;
     if (this.tool === "road") return BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z);
-    if (this.tool === "facility") return this.city.facilityCells({ x: d.end.x, z: d.end.z, size: FACILITY_TYPES[this.facility].size });
+    if (this.placesFacility()) return this.city.facilityCells({ x: d.end.x, z: d.end.z, size: FACILITY_TYPES[this.placedKind()].size });
+    if (this.tool === "policy") return [d.end];
     const cells: { x: number; z: number }[] = [];
     for (let z = Math.min(d.start.z, d.end.z); z <= Math.max(d.start.z, d.end.z); z++)
       for (let x = Math.min(d.start.x, d.end.x); x <= Math.max(d.start.x, d.end.x); x++) cells.push({ x, z });
@@ -294,12 +326,20 @@ class BuildGame {
       const ok = cost <= this.city.budget;
       this.renderer.setPreview(cells.map((c) => ({ ...c, ok })), 0x9aa3ab);
       label = `🛣️ 길 ${fresh}칸 · 💰${cost}${ok ? "" : " (예산 부족)"}`;
-    } else if (this.tool === "facility") {
-      const t = FACILITY_TYPES[this.facility];
-      const check = this.city.canPlaceFacility(this.facility, this.drag.end.x, this.drag.end.z);
+    } else if (this.placesFacility()) {
+      const kind = this.placedKind();
+      const t = FACILITY_TYPES[kind];
+      const check = this.city.canPlaceFacility(kind, this.drag.end.x, this.drag.end.z);
       this.renderer.setPreview(cells.map((c) => ({ ...c, ok: check.ok })), 0xffcf4a);
-      this.renderer.showCoverage(this.city, this.facility, this.drag.end);
+      this.renderer.showCoverage(this.city, kind, this.drag.end);
       label = check.ok ? `${t.emoji} ${t.name} · 💰${t.cost}` : `${t.emoji} ${check.reason}`;
+    } else if (this.tool === "policy" && this.policy) {
+      const t = POLICY_TYPES[this.policy];
+      const { x, z } = this.drag.end;
+      const ok =
+        this.policy === "signal" ? this.city.isJunction(x, z) : this.policy === "patrol" ? !!this.city.cell(x, z)?.road : this.city.facilities.get(this.city.cell(x, z)?.facility ?? -1)?.kind === "school";
+      this.renderer.setPreview([{ x, z, ok }], 0xffcf4a);
+      label = `${t.emoji} ${t.name}`;
     } else if (this.tool === "zone") {
       const marks = cells.map((c) => ({ ...c, ok: this.city.canZone(c.x, c.z) && this.city.cell(c.x, c.z)!.lot === null }));
       this.renderer.setPreview(marks, ZONE_COLORS[this.zone]);
@@ -318,14 +358,20 @@ class BuildGame {
   private applyDrag() {
     const d = this.drag!;
     const city = this.city;
-    if (this.tool === "facility") {
-      const check = city.canPlaceFacility(this.facility, d.end.x, d.end.z);
+    if (this.placesFacility()) {
+      const kind = this.placedKind();
+      const check = city.canPlaceFacility(kind, d.end.x, d.end.z);
       if (!check.ok) this.ui.toast(check.reason!);
       else {
-        city.placeFacility(this.facility, d.end.x, d.end.z);
-        this.ui.toast(`${FACILITY_TYPES[this.facility].emoji} ${FACILITY_TYPES[this.facility].name}을(를) 지었어요`);
+        city.placeFacility(kind, d.end.x, d.end.z);
+        this.ui.toast(`${FACILITY_TYPES[kind].emoji} ${FACILITY_TYPES[kind].name}을(를) 지었어요`);
+        this.renderer.showServices(city);
       }
-      this.renderer.showCoverage(city, this.facility);
+      this.renderer.showCoverage(city, kind);
+    } else if (this.tool === "policy" && this.policy) {
+      const { x, z } = d.end;
+      const r = this.policy === "signal" ? tapSignal(city, x, z) : this.policy === "patrol" ? tapPatrol(city, x, z) : tapClasses(city, x, z);
+      this.afterPolicy(r);
     } else if (this.tool === "road") {
       const cost = city.roadCost(BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z));
       if (cost > city.budget) this.ui.toast(`예산이 부족해요 (💰${cost} 필요)`);
@@ -342,6 +388,46 @@ class BuildGame {
       city.clearArea(d.start.x, d.start.z, d.end.x, d.end.z);
     }
     this.recompute();
+  }
+
+  /** Buttons on city-wide policy cards. */
+  private policyAction(id: PolicyId, action: PolicyAction) {
+    const city = this.city;
+    let r: PolicyResult;
+    if (id === "bus" || id === "factoryRule") r = setToggle(city, id, action === "on");
+    else if (id === "campaign" || id === "cleanup") r = runOnce(city, id);
+    else if (id === "trucks") r = changeTrucks(city, action === "more" ? 1 : -1);
+    else if (id === "tax" && (action === "low" || action === "normal" || action === "high")) r = setTax(city, action);
+    else return;
+    this.afterPolicy(r);
+  }
+
+  /** After a policy change: tell the student, and let services and satisfaction catch up now. */
+  private afterPolicy(r: PolicyResult) {
+    this.ui.toast(r.msg);
+    if (!r.ok) return;
+    this.city.services = updateServices(this.city);
+    this.traffic.slow = parkingSlowdown(this.city.services);
+    this.renderer.showServices(this.city);
+    this.showPolicyMarks();
+    this.recompute();
+  }
+
+  /** While a placed policy card is chosen, mark where it can go and what is already there. */
+  private showPolicyMarks() {
+    const city = this.city;
+    const marks: { x: number; z: number; ok: boolean }[] = [];
+    const rings: { x: number; z: number; r: number }[] = [];
+    if (this.policy === "signal")
+      for (let i = 0; i < GRID * GRID; i++) {
+        const x = i % GRID, z = (i / GRID) | 0;
+        if (city.isJunction(x, z)) marks.push({ x, z, ok: !city.policies.signals.has(i) });
+      }
+    if (this.policy === "patrol") for (const i of city.policies.patrols) rings.push({ x: i % GRID, z: (i / GRID) | 0, r: PATROL_RADIUS });
+    if (this.policy === "classes")
+      for (const f of city.facilities.values()) if (f.kind === "school") for (const c of city.facilityCells(f)) marks.push({ ...c, ok: !city.policies.classes.has(f.id) });
+    this.renderer.setMarks(marks);
+    this.renderer.setPolicyRings(rings);
   }
 
   private cancelDrag() {

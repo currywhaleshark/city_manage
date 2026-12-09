@@ -2,6 +2,7 @@ import { ZONE_LEVELS, type Zone } from "./buildings";
 import { CELL } from "./buildings/shapes";
 import { COSTS, FACILITY_TYPES, type Facility, type FacilityKind } from "./facilities";
 import { emptyServices, type Services } from "./services";
+import { emptyPolicies, type PolicyState } from "./policies";
 
 /**
  * State of a city the student builds from empty land: a square grid of cells,
@@ -108,6 +109,8 @@ export class BuildCity {
   /** Last morning's taxes and upkeep, for the budget note. */
   lastIncome = 0;
   lastUpkeep = 0;
+  /** Policies in force (phase 4). */
+  policies: PolicyState = emptyPolicies();
   /** Game time in hours since the city was founded (day 1, 07:00 = 7). */
   hours = 7;
   rng: Rng;
@@ -166,6 +169,23 @@ export class BuildCity {
     }
     this.roadVersion++;
     this.connected = null;
+    if (!on) {
+      this.policies.signals.delete(cellIndex(x, z));
+      this.policies.patrols.delete(cellIndex(x, z));
+    }
+  }
+
+  /** A road cell joined to three or four roads. */
+  isJunction(x: number, z: number) {
+    if (!this.cell(x, z)?.road) return false;
+    let n = 0;
+    for (const [dx, dz] of DIRS) if (this.cell(x + dx, z + dz)?.road) n++;
+    return n >= 3;
+  }
+
+  /** Drop signals left on cells that are no longer junctions after roads changed. */
+  private pruneSignals() {
+    for (const i of [...this.policies.signals.keys()]) if (!this.isJunction(i % GRID, (i / GRID) | 0)) this.policies.signals.delete(i);
   }
 
   /** Cells of a straight road from a to b along the longer axis. */
@@ -194,6 +214,7 @@ export class BuildCity {
         n++;
       }
     if (n) this.lotVersion++;
+    this.pruneSignals();
     return n;
   }
 
@@ -310,6 +331,7 @@ export class BuildCity {
         }
       }
     if (n) this.lotVersion++;
+    this.pruneSignals();
     return n;
   }
 
@@ -364,6 +386,7 @@ export class BuildCity {
     if (!f) return;
     for (const c of this.facilityCells(f)) this.cells[cellIndex(c.x, c.z)].facility = null;
     this.facilities.delete(id);
+    this.policies.classes.delete(id);
     this.lotVersion++;
   }
 

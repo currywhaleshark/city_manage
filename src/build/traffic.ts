@@ -1,13 +1,14 @@
 import { BuildCity, CELL, DIRS, GATES, GRID, Rng, cellCentre, cellIndex, inGrid } from "./city";
+import { SIGNAL_CLEAR, SIGNAL_CYCLE, SIGNAL_SPLIT, type SignalMode } from "./policies";
 
 /**
  * Commuter traffic for the build-mode prototype: cars drive the student's roads
  * between homes, jobs, shops and the map-edge gates, keeping to the right lane
- * and queueing behind the car ahead. Intersections have no signals yet.
- * Phase 3 replaces this with the shared IDM/junction engine for traffic problems.
+ * and queueing behind the car ahead. Junctions without signals let one side in at a time;
+ * signals (a phase 4 policy) let the two opposite sides of one road go together.
  */
 
-export type CarKind = 0 | 1 | 2; // 0 car, 1 taxi/van, 2 delivery truck
+export type CarKind = 0 | 1 | 2 | 3; // 0 car, 1 taxi/van, 2 delivery truck, 3 town bus
 
 export interface Car {
   /** Polyline in world metres along the right lane. */
@@ -24,6 +25,11 @@ export interface Car {
   /** Junction cell this car holds a turn in (-1 none) and its index along the path. */
   inside: number;
   insideIdx: number;
+  /** Driving seconds this car has been standing still, and on the road. */
+  still: number;
+  age: number;
+  /** Driving seconds the trip would take on empty roads. */
+  free: number;
 }
 
 interface Junction {
@@ -44,7 +50,14 @@ export const MAX_CARS = 360;
  * driving time, so one car on screen stands for several trips. This keeps the number of
  * cars on the road close to what the town would really have, and still grows with it.
  */
-export const CAR_SHARE = 0.45;
+export const CAR_SHARE = 0.3;
+/** Share of car trips still made by car when the town bus runs. */
+export const BUS_SHARE = 0.7;
+/**
+ * A car that stands still this long (driving seconds, about three game hours) gives up and
+ * takes another way home. Queues around a block can otherwise lock each other for good.
+ */
+export const GIVE_UP = 30;
 
 interface Place {
   road: number;
@@ -57,22 +70,40 @@ export class Traffic {
   congestion = new Float32Array(GRID * GRID);
   /** Most stopped cars seen on each road cell during the current hour (for problem checks). */
   hourPeak = new Float32Array(GRID * GRID);
+  /** Cars that gave up in a jam this hour (for problem facts). */
+  gaveUp = 0;
+  /** Trips given up last hour because they could not set off for two hours. */
+  dropped = 0;
+  /** Stopped car-seconds per road cell this hour: where people wait longest. */
+  hourWait = new Float32Array(GRID * GRID);
+  /** Trips finished this hour: driving time taken and the time they would take on empty roads. */
+  hourTrip = { taken: 0, free: 0, count: 0 };
   /** Speed cap (m/s) per road cell, e.g. where parked cars narrow the road; 0 = none. */
   slow = new Float32Array(GRID * GRID);
   private junctions = new Map<number, Junction>();
   private isJunction = new Uint8Array(GRID * GRID);
   private clock = 0;
-  private queue: { at: number; from: number; to: number; kind: CarKind }[] = [];
+  private queue: { at: number; from: number; to: number; kind: CarKind; hour: number }[] = [];
   private paths = new Map<string, number[] | null>();
   private roadVersion = -1;
   private rng = new Rng(4242);
+  /** Signal timing by junction cell, read from the city's policies. */
+  private signals: Map<number, SignalMode> = new Map();
 
   /** Schedule the trips of one game hour (`hour` = hour of day 0..23). */
   planHour(city: BuildCity, hour: number) {
     this.syncRoads(city);
-    // trips left over from the last hour leave as soon as there is room
+    // trips left over from the last hour leave as soon as there is room; older ones are given up
+    // (those people went another time or another way), so a jam cannot pile up for days
+    const before = this.queue.length;
+    this.queue = this.queue.filter((q) => q.hour >= city.hours - 1);
+    this.dropped = before - this.queue.length;
     for (const q of this.queue) q.at = 0;
     this.hourPeak.fill(0);
+    this.hourWait.fill(0);
+    // a trip that never set off counts as one that took four times as long
+    this.hourTrip = { taken: this.dropped * 60, free: this.dropped * 15, count: this.dropped };
+    this.gaveUp = 0;
     const homes: Place[] = [], jobs: Place[] = [], shops: Place[] = [], works: Place[] = [];
     for (const lot of city.lots.values()) {
       if (lot.occupants <= 0) continue;
@@ -121,10 +152,20 @@ export class Traffic {
       const n = this.rng.next() < 0.6 ? 1 : 0;
       for (let i = 0; i < n; i++) trips.push(this.rng.next() < 0.5 ? { from: gates[0], to: gates[1], kind: 2 } : { from: gates[1], to: gates[0], kind: 0 });
     }
-    const keep = CAR_SHARE;
+    const buses: typeof trips = [];
+    // the town bus runs between homes and workplaces all day (not thinned like cars)
+    const busOn = city.policies.bus && !city.unpaid;
+    if (busOn && homes.length && jobs.length && hour >= 6 && hour <= 21)
+      for (let i = 0; i < 2; i++) {
+        const home = pick(homes)!, job = pick(jobs)!;
+        buses.push(i % 2 ? { from: home, to: job, kind: 3 } : { from: job, to: home, kind: 3 });
+      }
+    for (const trip of buses) if (trip.from !== trip.to) this.queue.push({ ...trip, at: this.rng.next(), hour: city.hours });
+    // with the town bus some people leave the car at home (deliveries still drive)
+    const bus = busOn ? BUS_SHARE : 1;
     for (const trip of trips)
-      if (trip.from !== undefined && trip.to !== undefined && trip.from !== trip.to && this.rng.next() < keep)
-        this.queue.push({ ...trip, at: this.rng.next() });
+      if (trip.from !== undefined && trip.to !== undefined && trip.from !== trip.to && this.rng.next() < CAR_SHARE * (trip.kind < 2 ? bus : 1))
+        this.queue.push({ ...trip, at: this.rng.next(), hour: city.hours });
     this.queue.sort((a, b) => a.at - b.at);
   }
 
@@ -205,6 +246,7 @@ export class Traffic {
   /** Advance traffic by `dt` seconds of driving time; `hourFraction` is how far into the hour we are. */
   step(city: BuildCity, dt: number, hourFraction: number) {
     this.syncRoads(city);
+    this.signals = city.policies.signals;
     while (this.queue.length && this.queue[0].at <= hourFraction && this.cars.length < MAX_CARS) {
       const trip = this.queue.shift()!;
       const path = this.path(city, trip.from, trip.to);
@@ -217,7 +259,11 @@ export class Traffic {
         this.queue.sort((a, b) => a.at - b.at);
         break;
       }
-      this.cars.push({ pts, cells: path, seg: 0, t: 0, v: 0, kind: trip.kind, x: pts[0].x, z: pts[0].z, heading: 0, inside: -1, insideIdx: -1 });
+      let length = 0;
+      for (let k = 1; k < pts.length; k++) length += Math.hypot(pts[k].x - pts[k - 1].x, pts[k].z - pts[k - 1].z);
+      // a short wait at junctions is part of an ordinary trip
+      const free = length / VMAX + 2;
+      this.cars.push({ pts, cells: path, seg: 0, t: 0, v: 0, kind: trip.kind, x: pts[0].x, z: pts[0].z, heading: 0, inside: -1, insideIdx: -1, still: 0, age: 0, free });
     }
     // big time steps are split so queues stay stable at high speed
     const steps = Math.max(1, Math.ceil(dt / 0.12));
@@ -243,6 +289,14 @@ export class Traffic {
       const out = bySeg.get(`${J}>${exit}`);
       if (out?.length && out[out.length - 1].t < GAP_STOP + 2) return "exit";
     }
+    if (this.signals.has(J)) {
+      const axis = from % GRID !== J % GRID ? "x" : "z";
+      if (this.signalGreen(J) !== axis || j.occ.size >= 6) return "turn";
+      j.occ.add(c);
+      c.inside = J;
+      c.insideIdx = c.seg + 1;
+      return "ok";
+    }
     let oldest = from, oldestSince = j.waits.get(from) ?? this.clock;
     for (const [side, since] of j.waits) if (since < oldestSince) (oldest = side), (oldestSince = since);
     if (j.occ.size === 0) {
@@ -257,6 +311,21 @@ export class Traffic {
     c.inside = J;
     c.insideIdx = c.seg + 1;
     return "ok";
+  }
+
+  /** Which road has the green light at a signalled junction now: "x" east–west, "z" north–south, null all red. */
+  signalGreen(cell: number): "x" | "z" | null {
+    const mode = this.signals.get(cell);
+    if (mode === undefined) return null;
+    const t = (this.clock + (cell % 7) * 1.3) % SIGNAL_CYCLE; // neighbouring signals are not in step
+    const gx = SIGNAL_CYCLE * SIGNAL_SPLIT[mode];
+    if (t < gx - SIGNAL_CLEAR) return "x";
+    if (t >= gx && t < SIGNAL_CYCLE - SIGNAL_CLEAR) return "z";
+    return null;
+  }
+
+  hasSignal(cell: number) {
+    return this.signals.has(cell);
   }
 
   private release(c: Car) {
@@ -315,6 +384,18 @@ export class Traffic {
       const here = c.t < L0 / 2 ? c.cells[c.seg] : J;
       if (this.slow[here] > 0) target = Math.min(target, this.slow[here]);
       c.v += Math.max(-8 * dt, Math.min(3 * dt, target - c.v));
+      c.still = c.v < 0.5 ? c.still + dt : 0;
+      c.age += dt;
+      if (c.still > GIVE_UP) {
+        done.add(c);
+        this.gaveUp++;
+        // the trip still took at least this long
+        this.hourTrip.taken += c.age * 1.5;
+        this.hourTrip.free += c.free;
+        this.hourTrip.count++;
+        this.release(c);
+        continue;
+      }
       let move = c.v * dt;
       while (move > 0) {
         const L = segLen(c, c.seg);
@@ -332,6 +413,9 @@ export class Traffic {
         }
       }
       if (done.has(c)) {
+        this.hourTrip.taken += c.age;
+        this.hourTrip.free += c.free;
+        this.hourTrip.count++;
         this.release(c);
         continue;
       }
@@ -354,6 +438,7 @@ export class Traffic {
       const jam = present[i] ? Math.min(1, stopped[i] / 3) : 0;
       this.congestion[i] += (jam - this.congestion[i]) * k;
       if (stopped[i] > this.hourPeak[i]) this.hourPeak[i] = stopped[i];
+      this.hourWait[i] += stopped[i] * dt;
     }
   }
 }

@@ -179,12 +179,12 @@ test("upkeep is paid from morning taxes; without money facilities pause", () => 
   const city = new BuildCity();
   city.placeRoad(5, 20, 15, 20);
   city.placeFacility("library", 8, 19);
-  const lot = city.addLot("residential", 9, 19, 1, 1, 0, 1);
+  const lot = city.addLot("residential", 9, 19, 1, 1, 0, 5);
   lot.stage = "built";
   city.budget = 0;
   payDay(city);
-  assert.equal(city.lastIncome, COSTS.taxPerHousehold);
-  assert.equal(city.unpaid, true, "3 in taxes cannot pay upkeep 8");
+  assert.equal(city.lastIncome, Math.round(5 * COSTS.taxPerHousehold));
+  assert.equal(city.unpaid, true, "a few households' taxes cannot pay a library's upkeep");
   assert.equal(context(city).facilities.library.length, 0, "a paused library helps nobody");
   city.budget = 100;
   payDay(city);

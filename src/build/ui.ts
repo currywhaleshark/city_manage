@@ -3,18 +3,47 @@ import type { Demand, Satisfaction, Totals } from "./growth";
 import type { Lot } from "./city";
 import { FACILITY_ORDER, FACILITY_TYPES, type FacilityKind } from "./facilities";
 import { PROBLEM_INFO, type Problem, type ProblemKind } from "./problems";
+import {
+  BUILD_HINTS,
+  MAX_TRUCKS,
+  POLICY_GROUPS,
+  POLICY_TYPES,
+  TAX_LEVELS,
+  policiesOf,
+  timedStrength,
+  type PolicyGroup,
+  type PolicyId,
+  type PolicyState,
+  type TaxLevel,
+} from "./policies";
 
-export type Tool = "road" | "zone" | "clear" | "facility" | null;
+export type Tool = "road" | "zone" | "clear" | "facility" | "policy" | null;
+
+/** Button actions on a policy card that are not placed on the map. */
+export type PolicyAction = "on" | "off" | "run" | "more" | "less" | TaxLevel;
+
+/** What the policy cards need to show their state. */
+export interface PolicyView {
+  state: PolicyState;
+  hours: number;
+  /** Recycling centres (trucks cost upkeep per centre), car parks, and whether upkeep was unpaid. */
+  centres: number;
+  carParks: number;
+  unpaid: boolean;
+}
 
 export interface BudgetInfo {
   budget: number;
   income: number;
   upkeep: number;
   unpaid: boolean;
+  /** Today's upkeep split. */
+  parts: { facilities: number; roads: number; policies: number };
 }
 
 export interface UIHandlers {
-  tool(tool: Tool, zone: Zone, facility: FacilityKind): void;
+  tool(tool: Tool, zone: Zone, facility: FacilityKind, policy: PolicyId | null): void;
+  policyAction(id: PolicyId, action: PolicyAction): void;
   mapMode(on: boolean): void;
   pause(): void;
   speed(): void;
@@ -41,6 +70,7 @@ const HINTS: Record<Exclude<Tool, null>, string> = {
   zone: "길에 붙은 칸에는 작은 건물이 생겨요. 뒤 칸까지 칠해 두면 나중에 아파트 같은 큰 건물(2×2)을 지을 수 있어요.",
   clear: "끌어서 고른 곳의 길·구역·건물을 지워요. 쓴 돈은 돌아오지 않아요.",
   facility: "길에 붙은 곳에 손가락을 대고 움직여 자리를 고른 뒤 떼면 지어져요. 동그라미는 시설이 돕는 범위예요.",
+  policy: "문제에 맞는 정책 카드를 골라 보세요. 카드마다 좋은 점과 아쉬운 점이 있어요.",
 };
 
 export class BuildUI {
@@ -63,6 +93,11 @@ export class BuildUI {
   private current: Tool = null;
   private zone: Zone = "residential";
   private facility: FacilityKind = "park";
+  private group: PolicyGroup = "traffic";
+  private policy: PolicyId | null = null;
+  private policyView: PolicyView | null = null;
+  /** Problem kinds open now, to mark their policy tabs. */
+  private openKinds = new Set<ProblemKind>();
   private budgetNote = el("div", "b-budget");
   private mapBtn = el("button", "b-map", "🗺️ 만족도 지도");
   private mapOn = false;
@@ -116,7 +151,7 @@ export class BuildUI {
       { id: "zone", emoji: "🏠", name: "구역" },
       { id: "clear", emoji: "🧹", name: "지우기" },
       { id: "facility", emoji: "🏫", name: "시설" },
-      { id: "locked", emoji: "📜", name: "정책" },
+      { id: "policy", emoji: "📜", name: "정책" },
       { id: "locked", emoji: "🗣️", name: "주민" },
     ];
     for (const t of tools) {
@@ -144,12 +179,15 @@ export class BuildUI {
   }
 
   setTool(tool: Tool, zone = this.zone, facility = this.facility) {
+    if (tool !== "policy") this.policy = null;
     this.current = tool;
     this.zone = zone;
     this.facility = facility;
     this.deck.querySelectorAll<HTMLElement>(".b-card").forEach((b) => b.classList.toggle("sel", b.dataset.tool === tool));
     this.hand.innerHTML = "";
-    this.hand.hidden = tool !== "zone" && tool !== "facility";
+    this.hand.className = "b-hand" + (tool === "policy" ? " policy" : "");
+    this.hand.hidden = tool !== "zone" && tool !== "facility" && tool !== "policy";
+    if (tool === "policy") return this.renderPolicies();
     if (tool === "facility")
       for (const kind of FACILITY_ORDER) {
         const t = FACILITY_TYPES[kind];
@@ -173,13 +211,100 @@ export class BuildUI {
       }
     this.hint.hidden = !tool;
     if (tool) this.hint.textContent = tool === "facility" ? `${FACILITY_TYPES[facility].help} ${HINTS.facility}` : HINTS[tool];
-    this.h.tool(tool, zone, facility);
+    this.h.tool(tool, zone, facility, null);
+  }
+
+  /** Open the policy cards on a group (e.g. from a problem note). */
+  openPolicies(group: PolicyGroup) {
+    this.group = group;
+    this.policy = null;
+    this.setTool("policy");
+  }
+
+  setPolicyView(view: PolicyView) {
+    this.policyView = view;
+    if (this.current === "policy") this.renderPolicies(false);
+  }
+
+  /** Policy hand: group tabs, the group's cards, and the chosen card's front and back. */
+  private renderPolicies(notify = true) {
+    const view = this.policyView;
+    this.hand.innerHTML = "";
+    const tabs = el("div", "b-tabs");
+    for (const g of POLICY_GROUPS) {
+      const b = el("button", g.group === this.group ? "sel" : "", g.emoji);
+      b.setAttribute("aria-label", g.name);
+      if (g.group !== "money" && this.openKinds.has(g.group)) b.classList.add("alert");
+      b.onclick = () => {
+        this.group = g.group;
+        this.policy = null;
+        this.renderPolicies();
+      };
+      tabs.appendChild(b);
+    }
+    this.hand.appendChild(tabs);
+    for (const id of policiesOf(this.group)) {
+      const t = POLICY_TYPES[id];
+      const status = view ? policyStatus(id, view) : "";
+      const price = t.cost && t.upkeep ? `💰${t.cost}·매일${t.upkeep}` : t.cost ? `💰${t.cost}` : t.upkeep ? `매일 ${t.upkeep}` : t.scope === "tax" ? "" : "돈 안 들어요";
+      const b = el(
+        "button",
+        "b-card" + (id === this.policy ? " sel" : "") + (status ? " on" : "") + (t.cost > this.budget ? " poor" : ""),
+        `<span class="emoji">${t.emoji}</span><b>${t.name}</b><small>${t.short}</small>${price ? `<span class="cost">${price}</span>` : ""}${status ? `<span class="badge">${status}</span>` : ""}`,
+      );
+      b.onclick = () => {
+        this.policy = this.policy === id ? null : id;
+        this.renderPolicies();
+      };
+      this.hand.appendChild(b);
+    }
+    this.renderPolicyHint();
+    if (notify) this.h.tool("policy", this.zone, this.facility, this.policy && POLICY_TYPES[this.policy].scope === "place" ? this.policy : null);
+  }
+
+  private renderPolicyHint() {
+    const view = this.policyView;
+    this.hint.hidden = false;
+    this.hint.innerHTML = "";
+    if (!this.policy) {
+      this.hint.innerHTML = `${HINTS.policy}<div class="build">🏗️ ${BUILD_HINTS[this.group]}</div>`;
+      return;
+    }
+    const id = this.policy;
+    const t = POLICY_TYPES[id];
+    this.hint.innerHTML = `<b>${t.emoji} ${t.name}</b><div>${t.text}</div><div class="back">😕 ${t.downside}</div>` + (t.where ? `<div class="where">👆 ${t.where}</div>` : "");
+    if (!view) return;
+    const p = view.state;
+    const row = el("div", "row");
+    const button = (label: string, action: PolicyAction, on = false, disabled = false) => {
+      const b = el("button", on ? "on" : "", label);
+      b.disabled = disabled;
+      b.onclick = () => this.h.policyAction(id, action);
+      row.appendChild(b);
+    };
+    if (t.scope === "toggle") {
+      const on = id === "bus" ? p.bus : p.factoryRule;
+      button(on ? "그만두기" : `시작하기${t.upkeep ? ` (매일 ${t.upkeep})` : ""}`, on ? "off" : "on");
+    } else if (t.scope === "once") {
+      const left = timedStrength(p, id as "campaign" | "cleanup", view.hours);
+      button(left ? `다시 하기 💰${t.cost}` : `하기 💰${t.cost}`, "run", false, t.cost > this.budget);
+    } else if (t.scope === "level") {
+      button("− 한 대", "less", false, p.trucks === 0);
+      button(`+ 한 대 (센터마다 매일 ${t.upkeep})`, "more", false, p.trucks >= MAX_TRUCKS);
+    } else if (t.scope === "tax")
+      for (const level of ["low", "normal", "high"] as TaxLevel[]) {
+        const l = TAX_LEVELS[level];
+        button(`${l.name}${l.satisfaction ? ` (만족도 ${l.satisfaction > 0 ? "+" : "−"}${Math.abs(l.satisfaction)})` : ""}`, level, p.tax === level);
+      }
+    if (row.childElementCount) this.hint.appendChild(row);
   }
 
   update(t: Totals, d: Demand, avgSat: number | null, money: BudgetInfo) {
     this.demand = d;
     const people = Math.round(t.households * 2.4);
-    const poorChanged = this.current === "facility" && FACILITY_ORDER.some((k) => (FACILITY_TYPES[k].cost > this.budget) !== (FACILITY_TYPES[k].cost > money.budget));
+    const poorChanged =
+      (this.current === "facility" && FACILITY_ORDER.some((k) => (FACILITY_TYPES[k].cost > this.budget) !== (FACILITY_TYPES[k].cost > money.budget))) ||
+      (this.current === "policy" && Object.values(POLICY_TYPES).some((t) => (t.cost > this.budget) !== (t.cost > money.budget)));
     this.budget = money.budget;
     this.stats.innerHTML =
       `<div>👥 인구<br /><b>${people}명</b></div>` +
@@ -189,10 +314,11 @@ export class BuildUI {
     this.budgetNote.innerHTML = money.unpaid
       ? "⚠️ 운영비를 못 내서 시설이 문을 닫았어요"
       : money.income || money.upkeep
-        ? `오늘 아침 세금 <b>+${money.income}</b> · 운영비 <b>−${money.upkeep}</b>`
+        ? `오늘 아침 세금 <b>+${money.income}</b> · 운영비 <b>−${money.upkeep}</b><br /><small>시설 ${money.parts.facilities} · 길 ${money.parts.roads} · 정책 ${money.parts.policies}</small>`
         : "매일 아침 6시에 세금이 들어와요";
     this.budgetNote.classList.toggle("warn", money.unpaid);
-    if (poorChanged) this.setTool("facility", this.zone, this.facility);
+    if (poorChanged && this.current === "facility") this.setTool("facility", this.zone, this.facility);
+    else if (poorChanged) this.renderPolicies(false);
     for (const [zone, bar] of this.bars) {
       const v = d.value[zone];
       bar.style.height = `${Math.max(4, Math.round(Math.max(0, v) * 100))}%`;
@@ -268,6 +394,9 @@ export class BuildUI {
   /** Map pins for open problems; positions are set every frame by placePins. */
   setProblems(problems: Problem[]) {
     const keep = new Set(problems.map((p) => p.kind));
+    const changed = keep.size !== this.openKinds.size || [...keep].some((k) => !this.openKinds.has(k));
+    this.openKinds = keep;
+    if (changed && this.current === "policy") this.renderPolicies(false);
     for (const [kind, pin] of this.pinEls)
       if (!keep.has(kind)) {
         pin.remove();
@@ -305,6 +434,9 @@ export class BuildUI {
         info.voices.map((v) => `<div class="voice"><b>${v.who}</b> “${v.text}”</div>`).join("") +
         `<div class="status">💡 ${info.hint}</div>`,
     );
+    const open = el("button", "b-cta", "📜 해결 카드 보기");
+    open.onclick = () => this.openPolicies(p.kind);
+    this.note.appendChild(open);
   }
 
   hideLot() {
@@ -342,5 +474,34 @@ export class BuildUI {
     modal.appendChild(box);
     modal.onclick = (e) => e.target === modal && modal.remove();
     this.root.appendChild(modal);
+  }
+}
+
+/** Short state for a policy card badge ("" when not in force). */
+function policyStatus(id: PolicyId, v: PolicyView): string {
+  const p = v.state;
+  switch (id) {
+    case "signal":
+      return p.signals.size ? `${p.signals.size}곳` : "";
+    case "patrol":
+      return p.patrols.size ? `${p.patrols.size}곳` : "";
+    case "parkingLot":
+      return v.carParks ? `${v.carParks}곳` : "";
+    case "classes":
+      return p.classes.size ? `${p.classes.size}곳` : "";
+    case "trucks":
+      return p.trucks ? `+${p.trucks}대` : "";
+    case "bus":
+      return p.bus ? (v.unpaid ? "멈춤" : "운행 중") : "";
+    case "factoryRule":
+      return p.factoryRule ? "시행 중" : "";
+    case "campaign":
+    case "cleanup": {
+      const at = id === "campaign" ? p.campaignAt : p.cleanupAt;
+      const left = at < 0 ? 0 : at + POLICY_TYPES[id].hours! - v.hours;
+      return timedStrength(p, id, v.hours) ? `${Math.ceil(left / 24 * 10) / 10}일 남음` : "";
+    }
+    case "tax":
+      return TAX_LEVELS[p.tax].name;
   }
 }

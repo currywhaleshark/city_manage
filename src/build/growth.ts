@@ -2,6 +2,7 @@ import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
 import { BuildCity, DIRS, GRID, RIVER, cellIndex, singleMax, zoneMax, type Lot } from "./city";
 import { COSTS, FACILITY_TYPES, SEWAGE_CAPACITY, type FacilityKind } from "./facilities";
 import { updateServices } from "./services";
+import { TAX_LEVELS, policyUpkeep } from "./policies";
 
 /**
  * Demand, satisfaction and growth of the build mode.
@@ -122,7 +123,7 @@ export interface Context {
 const lotPoint = (lot: Lot) => ({ x: lot.x + (lot.size - 1) / 2, z: lot.z + (lot.size - 1) / 2 });
 
 export function context(city: BuildCity, congestion?: Float32Array): Context {
-  const facilities: Context["facilities"] = { school: [], park: [], library: [], community: [], recycling: [], sewage: [] };
+  const facilities: Context["facilities"] = { school: [], park: [], library: [], community: [], recycling: [], sewage: [], parking: [] };
   const schools: Context["schools"] = [];
   if (!city.unpaid)
     for (const f of city.facilities.values()) {
@@ -186,6 +187,18 @@ export function satisfaction(
     }
   if (parkedNear >= 2)
     add("🚙", zone === "commercial" ? "손님이 차 댈 곳이 없어요" : "길가 주차 때문에 다니기 힘들어요", zone === "commercial" ? -4 : -6);
+  // policies people feel
+  const policy = city.policies;
+  const lotId = (at as Partial<Lot>).id;
+  const tax = TAX_LEVELS[policy.tax].satisfaction;
+  if (tax && zone !== "industrial") add("💰", tax > 0 ? "세금이 적어요" : "세금이 비싸요", tax);
+  if (policy.bus && !city.unpaid && zone === "residential") add("🚌", "마을버스로 다니기 편해요", 3);
+  if (zone === "commercial" && lotId !== undefined) {
+    if (city.services.patrolled.has(lotId)) add("👮", "주차 단속으로 손님이 줄었어요", -6);
+    else if (city.services.carParkShops.has(lotId)) add("🅿️", "공동주차장이 가까워요", 4);
+  }
+  const toRiver = p.x < RIVER.x0 ? RIVER.x0 - p.x : p.x > RIVER.x1 ? p.x - RIVER.x1 : 0;
+  if (zone === "industrial" && policy.factoryRule && toRiver <= 5) add("🏭", "폐수를 정화하는 비용이 들어요", -6);
   const within = (list: { x: number; z: number; n: number }[], r: number) =>
     list.reduce((s, q) => s + (dist(p, q) <= r ? q.n : 0), 0);
 
@@ -214,7 +227,7 @@ export function satisfaction(
     if (nearest(f.community) <= FACILITY_TYPES.community.radius) add("🏛️", "주민센터가 가까워요", 4);
     if (nearest(f.recycling) <= 2.5) add("♻️", "자원순환센터 냄새가 나요", -8);
     if (nearest(f.sewage) <= 2.5) add("💧", "하수처리시설이 가까워요", -6);
-    const river = p.x < RIVER.x0 ? RIVER.x0 - p.x : p.x > RIVER.x1 ? p.x - RIVER.x1 : 0;
+    const river = toRiver;
     const dirt = city.services.river[Math.max(0, Math.min(GRID - 1, Math.round(p.z)))];
     if (river <= 4 && dirt > 0.3) add("🤢", "강에서 냄새가 나요", -Math.round(4 + 12 * dirt));
     if (ctx.totals.households > 10 && ctx.totals.jobs < ctx.totals.households * 0.6)
@@ -394,15 +407,32 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
   return { demand: demand(context(city, congestion).totals), satisfaction: sats, news };
 }
 
-/** Morning taxes in, facility upkeep out. Without enough money, facilities pause for the day. */
-export function payDay(city: BuildCity): string[] {
+/** Daily upkeep split into facilities, roads and policies. */
+export function upkeepParts(city: BuildCity) {
+  const facilities = [...city.facilities.values()].reduce((s, f) => s + FACILITY_TYPES[f.kind].upkeep, 0);
+  let roadCells = 0;
+  for (const c of city.cells) if (c.road) roadCells++;
+  const roads = Math.round(roadCells / COSTS.roadCellsPerUpkeep);
+  const centres = [...city.facilities.values()].filter((f) => f.kind === "recycling").length;
+  const policies = policyUpkeep(city.policies, centres);
+  return { facilities, roads, policies, total: facilities + roads + policies };
+}
+
+/** Taxes one morning brings in at the current tax level. */
+export function dailyIncome(city: BuildCity) {
   const t = totals(city);
   let shops = 0, workers = 0;
   for (const lot of city.lots.values())
     if (lot.zone === "commercial") shops += lot.occupants;
     else if (lot.zone === "industrial") workers += lot.occupants;
-  const income = t.households * COSTS.taxPerHousehold + shops * COSTS.taxPerShop + workers * COSTS.taxPerWorker;
-  const upkeep = [...city.facilities.values()].reduce((s, f) => s + FACILITY_TYPES[f.kind].upkeep, 0);
+  const base = t.households * COSTS.taxPerHousehold + shops * COSTS.taxPerShop + workers * COSTS.taxPerWorker;
+  return Math.round(base * TAX_LEVELS[city.policies.tax].rate);
+}
+
+/** Morning taxes in, upkeep out. Without enough money, facilities and paid policies pause for the day. */
+export function payDay(city: BuildCity): string[] {
+  const income = dailyIncome(city);
+  const upkeep = upkeepParts(city).total;
   city.budget += income;
   city.lastIncome = income;
   city.lastUpkeep = upkeep;

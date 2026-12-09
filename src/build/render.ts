@@ -50,6 +50,14 @@ export class BuildRenderer {
   private riverMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshLambertMaterial>;
   private bags = new THREE.Mesh(new THREE.BufferGeometry(), this.buildingMaterial);
   private parkedMesh!: THREE.InstancedMesh;
+  /** Policy marks: cells where a chosen policy card can go, and patrol ranges. */
+  private marks: THREE.InstancedMesh;
+  private policyRings = new THREE.Group();
+  /** Signal poles, their lamps (coloured by the light they show) and patrol cars. */
+  private signalPoles!: THREE.InstancedMesh;
+  private signalLamps!: THREE.InstancedMesh;
+  private lampAxis: { cell: number; axis: "x" | "z" }[] = [];
+  private patrolCars!: THREE.InstancedMesh;
   private carMeshes: THREE.InstancedMesh[] = [];
   private roadVersion = -1;
   private lotVersion = -1;
@@ -139,7 +147,15 @@ export class BuildRenderer {
     this.preview.count = 0;
     this.preview.renderOrder = 2;
     this.preview.position.y = 0.25;
-    this.scene.add(this.preview, this.selection, this.rings);
+    this.marks = new THREE.InstancedMesh(
+      new THREE.PlaneGeometry(CELL - 1.2, CELL - 1.2).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.5, depthWrite: false }),
+      600,
+    );
+    this.marks.count = 0;
+    this.marks.renderOrder = 2;
+    this.marks.position.y = 0.22;
+    this.scene.add(this.preview, this.selection, this.rings, this.marks, this.policyRings);
 
     this.setupCars();
     addEventListener("resize", () => this.resize(container));
@@ -362,14 +378,17 @@ export class BuildRenderer {
       }
     for (const f of city.facilities.values()) {
       const dir = city.facilityAccess(f)?.dir ?? 2;
-      const key = `${f.kind}${dir}`;
+      const extra = city.policies.classes.has(f.id);
+      const key = `${f.kind}${dir}${extra}`;
       const old = this.facilityMeshes.get(f.id);
       const material = this.mapMode === "satisfaction" ? this.neutralMaterial : city.unpaid ? this.vacantMaterial : this.buildingMaterial;
       if (old?.key === key) {
         old.mesh.material = material;
         continue;
       }
-      const mesh = old?.mesh ?? new THREE.Mesh(createFacility(f.kind, f.seed).geometry, material);
+      const mesh = old?.mesh ?? new THREE.Mesh(undefined, material);
+      if (old) mesh.geometry.dispose();
+      mesh.geometry = createFacility(f.kind, f.seed, extra).geometry;
       mesh.material = material;
       mesh.castShadow = mesh.receiveShadow = true;
       const c = city.facilityCentre(f);
@@ -434,15 +453,119 @@ export class BuildRenderer {
     this.parkedMesh.castShadow = true;
     this.parkedMesh.frustumCulled = false;
     this.scene.add(this.parkedMesh);
-    const models = ["compact-hatchback-386417", "yellow-cab-8df4a0", "delivery-truck-a9537e"];
+    // the town bus (phase 4)
+    const busFallback = new ShapeBuilder();
+    busFallback.box(2.4, 2.6, 9, 0, 0.3, 0, 0x3f8f5a);
+    const bus = new THREE.InstancedMesh(busFallback.build(), material, 60);
+    bus.count = 0;
+    bus.castShadow = true;
+    bus.frustumCulled = false;
+    this.carMeshes.push(bus);
+    this.scene.add(bus);
+    // signals and patrol cars
+    const pole = new ShapeBuilder();
+    pole.box(0.25, 4.2, 0.25, 0, 0, 0, 0x4a4f55);
+    pole.box(0.6, 1.4, 0.5, 0, 3.2, 0.3, 0x2f3336);
+    this.signalPoles = new THREE.InstancedMesh(pole.build(), material, 256);
+    const lamp = new THREE.SphereGeometry(0.32, 10, 8);
+    this.signalLamps = new THREE.InstancedMesh(lamp, new THREE.MeshBasicMaterial({ color: 0xffffff }), 256);
+    this.patrolCars = new THREE.InstancedMesh(geo, material, 64);
+    for (const m of [this.signalPoles, this.signalLamps, this.patrolCars]) {
+      m.count = 0;
+      m.frustumCulled = false;
+      m.castShadow = m !== this.signalLamps;
+      this.scene.add(m);
+    }
+    const models = ["compact-hatchback-386417", "yellow-cab-8df4a0", "delivery-truck-a9537e", "city-bus-49fd97", "police-cruiser-a2d25e"];
     const loader = new GLTFLoader();
     models.forEach((name, k) =>
       loader.load(`./assets/polyfork/${name}.glb`, (gltf) => {
         const merged = bakeVertexColors(gltf.scene);
-        if (merged) this.carMeshes[k].geometry = merged;
-        if (merged && k === 0) this.parkedMesh.geometry = merged;
+        if (!merged) return;
+        if (k < 4) this.carMeshes[k].geometry = merged;
+        if (k === 0) this.parkedMesh.geometry = merged;
+        if (k === 4) this.patrolCars.geometry = merged;
       }),
     );
+  }
+
+  /** Cells to mark while a placed policy card is chosen (ok = can go here, else already done). */
+  setMarks(cells: { x: number; z: number; ok: boolean }[]) {
+    const m = new THREE.Matrix4(), col = new THREE.Color();
+    this.marks.count = Math.min(600, cells.length);
+    cells.slice(0, 600).forEach((c, i) => {
+      const p = cellCentre(c.x, c.z);
+      m.makeTranslation(p.x, 0, p.z);
+      this.marks.setMatrixAt(i, m);
+      this.marks.setColorAt(i, col.set(c.ok ? 0xffcf4a : 0x7fd17f));
+    });
+    this.marks.instanceMatrix.needsUpdate = true;
+    if (this.marks.instanceColor) this.marks.instanceColor.needsUpdate = true;
+  }
+
+  /** Range rings for placed policies (patrols). */
+  setPolicyRings(rings: { x: number; z: number; r: number }[]) {
+    this.policyRings.clear();
+    for (const ring of rings) {
+      const r = ring.r * CELL;
+      const p = cellCentre(ring.x, ring.z);
+      const edge = new THREE.Mesh(new THREE.RingGeometry(r - 0.8, r, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x5aa0e6, transparent: true, opacity: 0.85, depthWrite: false }));
+      const fill = new THREE.Mesh(new THREE.CircleGeometry(r, 64).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x5aa0e6, transparent: true, opacity: 0.12, depthWrite: false }));
+      for (const mesh of [edge, fill]) {
+        mesh.position.set(p.x, 0.3, p.z);
+        mesh.renderOrder = 3;
+        this.policyRings.add(mesh);
+      }
+    }
+  }
+
+  /** Signal poles at two corners of each signalled junction, and patrol cars at the kerb. */
+  private showPolicies(city: BuildCity) {
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1), pos = new THREE.Vector3();
+    let n = 0;
+    this.lampAxis = [];
+    const corner = CELL / 2 - 0.5;
+    for (const [cell] of city.policies.signals) {
+      const c = cellCentre(cell % GRID, (cell / GRID) | 0);
+      // the north-east pole faces east–west traffic, the south-west pole north–south traffic
+      for (const [sx, sz, axis] of [[1, -1, "x"], [-1, 1, "z"]] as const) {
+        if (n >= 256) break;
+        q.setFromAxisAngle(up, axis === "x" ? Math.PI / 2 : 0);
+        m.compose(pos.set(c.x + sx * corner, 0, c.z + sz * corner), q, one);
+        this.signalPoles.setMatrixAt(n, m);
+        const lampAt = new THREE.Vector3(0, 3.9, 0.62).applyQuaternion(q).add(pos);
+        m.makeTranslation(lampAt.x, lampAt.y, lampAt.z);
+        this.signalLamps.setMatrixAt(n, m);
+        this.lampAxis.push({ cell, axis });
+        n++;
+      }
+    }
+    this.signalPoles.count = this.signalLamps.count = n;
+    this.signalPoles.instanceMatrix.needsUpdate = this.signalLamps.instanceMatrix.needsUpdate = true;
+    let k = 0;
+    for (const cell of city.policies.patrols) {
+      if (k >= 64) break;
+      const x = cell % GRID, z = (cell / GRID) | 0;
+      const p = cellCentre(x, z);
+      // park along the road, on whichever side is not another road
+      const along = city.cell(x + 1, z)?.road || city.cell(x - 1, z)?.road ? 0 : 1;
+      const [dx, dz] = along === 0 ? [0, 1] : [1, 0];
+      q.setFromAxisAngle(up, along === 0 ? Math.PI / 2 : 0);
+      m.compose(pos.set(p.x + dx * 2.9, 0.06, p.z + dz * 2.9), q, one);
+      this.patrolCars.setMatrixAt(k++, m);
+    }
+    this.patrolCars.count = k;
+    this.patrolCars.instanceMatrix.needsUpdate = true;
+  }
+
+  /** Lamp colours follow each signal's light. */
+  private updateSignals(traffic: Traffic) {
+    const col = new THREE.Color();
+    this.lampAxis.forEach((l, i) => {
+      const green = traffic.signalGreen(l.cell);
+      this.signalLamps.setColorAt(i, col.set(green === l.axis ? 0x3ddc5a : green === null ? 0xffc23d : 0xe8483a));
+    });
+    if (this.signalLamps.instanceColor) this.signalLamps.instanceColor.needsUpdate = true;
   }
 
   /** River colour from clean blue to murky green-brown, row by row. */
@@ -460,6 +583,7 @@ export class BuildRenderer {
   /** Rubbish bags at the kerb, river colour and cars parked in the street. */
   showServices(city: BuildCity) {
     this.setRiver(city.services.river);
+    this.showPolicies(city);
     const s = new ShapeBuilder();
     let any = false;
     const bagColors = [0x2c3a2c, 0x3a3f44, 0x2f4f6f, 0x4a4a2a];
@@ -500,7 +624,8 @@ export class BuildRenderer {
   }
 
   updateCars(traffic: Traffic) {
-    const counts = [0, 0, 0];
+    const counts = [0, 0, 0, 0];
+    this.updateSignals(traffic);
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const up = new THREE.Vector3(0, 1, 0);
@@ -509,14 +634,14 @@ export class BuildRenderer {
     for (const c of traffic.cars) {
       const mesh = this.carMeshes[c.kind];
       const i = counts[c.kind]++;
-      if (i >= 400) continue;
+      if (i >= (c.kind === 3 ? 60 : 400)) continue;
       const onBridge = c.x > cellCentre(RIVER.x0, 0).x - CELL / 2 && c.x < cellCentre(RIVER.x1, 0).x + CELL / 2;
       q.setFromAxisAngle(up, c.heading);
       m.compose(pos.set(c.x, onBridge ? 0.66 : 0.06, c.z), q, one);
       mesh.setMatrixAt(i, m);
     }
     this.carMeshes.forEach((mesh, k) => {
-      mesh.count = Math.min(400, counts[k]);
+      mesh.count = Math.min(k === 3 ? 60 : 400, counts[k]);
       mesh.instanceMatrix.needsUpdate = true;
     });
   }

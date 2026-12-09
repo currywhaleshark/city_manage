@@ -25,7 +25,7 @@ export const PROBLEM_INFO: Record<ProblemKind, ProblemInfo> = {
       { who: "회사원", text: "아침마다 이 길에서 한참 서 있어요. 회사에 늦을까 봐 걱정돼요." },
       { who: "버스 기사", text: "모두 한 길로만 다녀요. 다른 길이 있으면 좋겠어요." },
     ],
-    hint: "차가 한 교차로로 몰리지 않게 다른 길을 더 내 보세요. 집과 일터가 가까우면 차가 덜 다녀요.",
+    hint: "📜 정책 카드의 🚦신호등이나 🚌마을버스를 써 보세요. 다른 길을 더 내서 차를 나누는 것도 방법이에요.",
   },
   parking: {
     title: "길가에 차가 서 있어요",
@@ -34,7 +34,7 @@ export const PROBLEM_INFO: Record<ProblemKind, ProblemInfo> = {
       { who: "걸어가는 어린이", text: "길가에 세운 차 때문에 앞이 안 보여서 무서워요." },
       { who: "가게 손님", text: "장 보러 왔는데 차를 댈 곳이 없어요. 잠깐만 세워 둘게요." },
     ],
-    hint: "손님이 많은 상가 앞에서 생겨요. 주차장 같은 해결 방법은 다음 단계(정책)에서 열려요.",
+    hint: "📜 정책 카드의 👮주차 단속이나 🅿️공동주차장을 써 보세요. 둘은 결과가 달라요.",
   },
   garbage: {
     title: "쓰레기가 쌓였어요",
@@ -43,7 +43,7 @@ export const PROBLEM_INFO: Record<ProblemKind, ProblemInfo> = {
       { who: "이웃 주민", text: "봉투를 내놨는데 며칠째 그대로예요. 냄새가 나요." },
       { who: "수거차 기사", text: "동네가 커져서 하루에 다 못 돌아요. 센터가 멀기도 하고요." },
     ],
-    hint: "자원순환센터가 범위 안에 있는지, 한 곳이 너무 많은 동네를 맡고 있지 않은지 살펴보세요.",
+    hint: "자원순환센터 범위 안인지 살펴보세요. 📜 정책 카드의 🚛수거차 늘리기나 📣쓰레기 줄이기 안내도 있어요.",
   },
   river: {
     title: "강물이 더러워졌어요",
@@ -52,7 +52,7 @@ export const PROBLEM_INFO: Record<ProblemKind, ProblemInfo> = {
       { who: "강가 주민", text: "강에서 냄새가 나서 창문을 못 열어요." },
       { who: "공장 직원", text: "우리 공장 물도 강으로 가요. 깨끗하게 해서 보내고 싶어요." },
     ],
-    hint: "집에서 나온 물을 처리하는 💧하수처리시설이 있는지, 공장이 강가에 몰려 있지 않은지 살펴보세요. 강은 아래쪽(남쪽)으로 흘러요.",
+    hint: "💧하수처리시설이 있는지, 공장이 강가에 몰려 있지 않은지 살펴보세요. 강은 남쪽으로 흘러요. 📜 정책 카드에 🏭공장 폐수 정화와 🧹하천 청소가 있어요.",
   },
   school: {
     title: "학교가 붐벼요",
@@ -61,7 +61,7 @@ export const PROBLEM_INFO: Record<ProblemKind, ProblemInfo> = {
       { who: "학생", text: "교실에 친구가 너무 많아서 자리가 좁아요." },
       { who: "선생님", text: "동네에 아이들이 많아졌어요. 학교 하나로는 모자라요." },
     ],
-    hint: "학교 하나가 250가구까지 맡아요. 아이들이 많은 동네 가까이에 학교를 하나 더 지어 보세요.",
+    hint: "학교 하나가 250가구까지 맡아요. 학교를 하나 더 짓거나 📜 정책 카드의 🏫교실 늘리기를 써 보세요.",
   },
 };
 
@@ -87,35 +87,44 @@ interface Candidate {
 }
 
 const RUSH_CHECK = new Set([9, 10, 18, 19]); // checked at the end of these hours
-/** Stopped cars around one spot (the cell and two cells each way) that count as a jam. */
-export const TRAFFIC_QUEUE = 12;
+/**
+ * Waiting around one junction that counts as a jam: stopped car-seconds of driving time on the
+ * junction and two cells up each road during one rush hour. 10 driving seconds make a game hour,
+ * so 60 car-seconds are six hours of waiting added over all the cars.
+ */
+export const TRAFFIC_WAIT = 60;
 
-/** Worst queue: stopped cars summed over a cross of cells around each road cell. */
-export function worstQueue(traffic: Traffic) {
-  let queue = 0, at = -1;
+/** Junction where cars waited longest this hour, and how long (stopped car-seconds). */
+export function worstJunction(city: BuildCity, traffic: Traffic) {
+  let wait = 0, at = -1;
   for (let i = 0; i < GRID * GRID; i++) {
-    if (!traffic.hourPeak[i]) continue;
     const x = i % GRID, z = (i / GRID) | 0;
-    let sum = traffic.hourPeak[i];
+    if (!city.isJunction(x, z)) continue;
+    let sum = traffic.hourWait[i];
     for (let k = 1; k <= 2; k++)
       for (const [dx, dz] of [[k, 0], [-k, 0], [0, k], [0, -k]]) {
         const nx = x + dx, nz = z + dz;
-        if (nx >= 0 && nz >= 0 && nx < GRID && nz < GRID) sum += traffic.hourPeak[nz * GRID + nx];
+        if (nx >= 0 && nz >= 0 && nx < GRID && nz < GRID) sum += traffic.hourWait[nz * GRID + nx];
       }
-    if (sum > queue) (queue = sum), (at = i);
+    if (sum > wait) (wait = sum), (at = i);
   }
-  return { queue, at };
+  return { wait, at };
 }
+
+/** Waiting time in game hours, for the facts (one driving second is six game minutes). */
+export const waitHours = (carSeconds: number) => Math.round(carSeconds / 10);
 
 export function detectProblems(city: BuildCity, traffic: Traffic | null): Map<ProblemKind, Candidate | null> {
   const hour = city.hours % 24;
   const found = new Map<ProblemKind, Candidate | null>();
   // rush-hour queues (judged only in rush hours: otherwise "no answer")
   if (traffic && RUSH_CHECK.has(hour)) {
-    const { queue, at } = worstQueue(traffic);
+    const { wait, at } = worstJunction(city, traffic);
     found.set(
       "traffic",
-      queue >= TRAFFIC_QUEUE ? { kind: "traffic", x: at % GRID, z: (at / GRID) | 0, fact: `출퇴근 시간에 이 교차로 주변에서 멈춰 선 차가 ${Math.round(queue)}대까지 있었어요.` } : null,
+      wait >= TRAFFIC_WAIT
+        ? { kind: "traffic", x: at % GRID, z: (at / GRID) | 0, fact: `출퇴근 한 시간 동안 이 교차로에서 차들이 기다린 시간을 모두 더하면 ${waitHours(wait)}시간이에요.` }
+        : null,
     );
   }
   // street parking (daytime only)

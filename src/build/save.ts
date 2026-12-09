@@ -1,6 +1,7 @@
 import type { Zone } from "./buildings";
 import { BuildCity, GRID, type Lot } from "./city";
 import { COSTS, type Facility } from "./facilities";
+import { emptyPolicies, type SignalMode, type TaxLevel } from "./policies";
 
 /** Saved build-mode city. Cars are not saved; they set off again after loading. */
 export interface BuildSave {
@@ -20,6 +21,18 @@ export interface BuildSave {
   unpaid?: boolean;
   lastIncome?: number;
   lastUpkeep?: number;
+  /** Added in phase 4. */
+  policies?: {
+    tax: TaxLevel;
+    bus: boolean;
+    factoryRule: boolean;
+    trucks: number;
+    campaignAt: number;
+    cleanupAt: number;
+    signals: [number, SignalMode][];
+    patrols: number[];
+    classes: number[];
+  };
 }
 
 const KEY = "our-town-build-v1";
@@ -43,6 +56,12 @@ export function serialize(city: BuildCity): BuildSave {
     unpaid: city.unpaid,
     lastIncome: city.lastIncome,
     lastUpkeep: city.lastUpkeep,
+    policies: {
+      ...city.policies,
+      signals: [...city.policies.signals],
+      patrols: [...city.policies.patrols],
+      classes: [...city.policies.classes],
+    },
   };
 }
 
@@ -74,6 +93,10 @@ export function deserialize(data: BuildSave): BuildCity {
   city.unpaid = data.unpaid ?? false;
   city.lastIncome = data.lastIncome ?? 0;
   city.lastUpkeep = data.lastUpkeep ?? 0;
+  const p = data.policies;
+  city.policies = p
+    ? { ...emptyPolicies(), ...p, signals: new Map(p.signals), patrols: new Set(p.patrols), classes: new Set(p.classes) }
+    : emptyPolicies();
   city.markChanged();
   return city;
 }

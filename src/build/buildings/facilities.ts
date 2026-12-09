@@ -10,8 +10,11 @@ const WHITE = 0xf2f0ea;
 const LEAVES = [0x5d9a4f, 0x6aa85a, 0x4f8a45];
 const TRUNK = 0x7a5a3c;
 
-/** Building for a public facility; the street side faces +Z like zone buildings. */
-export function createFacility(kind: FacilityKind, seed: number): GeneratedBuilding {
+/**
+ * Building for a public facility; the street side faces +Z like zone buildings.
+ * `extra` adds the classroom wing a school gets from the "more classrooms" policy.
+ */
+export function createFacility(kind: FacilityKind, seed: number, extra = false): GeneratedBuilding {
   const rng = lotRandom(seed * 7 + kind.length);
   const s = new ShapeBuilder();
   let cells: [number, number] = [1, 1];
@@ -39,6 +42,13 @@ export function createFacility(kind: FacilityKind, seed: number): GeneratedBuild
     s.box(0.12, 7, 0.12, -7.2, base, 6.8, 0xdddddd);
     s.box(1.4, 0.9, 0.04, -6.5, base + 6, 6.8, WHITE);
     for (const x of [-7.2, 7.2]) s.tree(x, -1.4, 0.7, TRUNK, rng.pick(LEAVES));
+    if (extra) {
+      // new classroom wing on part of the field: the playground gets smaller
+      s.box(5.2, 2 * fh, 4.2, -4.6, base, 2.6, 0xf7efd9);
+      s.box(5.3, 0.5, 4.3, -4.6, base + 2 * fh - 0.7, 2.6, 0x3f6e9a);
+      for (let f = 0; f < 2; f++) s.windowRow("front", 5.2, 3, 4.72, base + f * fh + 1.0, 1.1, 1.3, GLASS, -4.6);
+      s.box(5.6, 0.25, 4.6, -4.6, base + 2 * fh, 2.6, 0xa86a52);
+    }
     height = base + floors * fh + 2.4;
   } else if (kind === "park") {
     const base = 0.08;
@@ -97,6 +107,28 @@ export function createFacility(kind: FacilityKind, seed: number): GeneratedBuild
     s.box(2.6, 2.2, 1.6, 5.8, base, 7.6, WHITE);
     s.box(1.6, 0.8, 0.05, -1, base + 7.2, 0.95, WHITE);
     height = 8;
+  } else if (kind === "parking") {
+    // shared car park: asphalt, white bays, a few cars and a P sign
+    const base = 0.06;
+    s.box(CELL - 0.1, base, CELL - 0.1, 0, 0, 0, 0x5b6066);
+    for (let i = 0; i < 4; i++) {
+      const x = -2.7 + i * 1.8;
+      s.box(0.12, 0.02, 3, x - 0.9, base, -2, WHITE);
+      s.box(0.12, 0.02, 3, x - 0.9, base, 2, WHITE);
+    }
+    s.box(0.12, 0.02, 3, 4.5, base, -2, WHITE);
+    s.box(0.12, 0.02, 3, 4.5, base, 2, WHITE);
+    const cars = [0xd94141, 0x2f7fbf, 0xe9e9e9, 0x3a3f44, 0xf2b21b];
+    for (let i = 0; i < 5; i++) {
+      if (rng.next() < 0.3) continue;
+      const x = -2.7 + (i % 4) * 1.8, z = i < 4 ? -2 : 2;
+      s.box(1.5, 0.9, 2.8, x, base + 0.2, z, cars[i]);
+      s.box(1.3, 0.55, 1.4, x, base + 1.1, z - 0.2, 0x2c3a44);
+    }
+    s.box(0.15, 3, 0.15, 3.4, base, 3.4, 0x6b6f73);
+    s.box(1.4, 1.4, 0.12, 3.4, base + 2.6, 3.4, 0x2f6fbf);
+    s.box(0.5, 0.9, 0.04, 3.3, base + 2.85, 3.47, WHITE);
+    height = 4;
   } else {
     // sewage works: round settling tanks and a control building
     cells = [2, 2];

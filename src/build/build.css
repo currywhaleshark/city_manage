@@ -122,3 +122,23 @@ button { font: inherit; color: inherit; }
 @keyframes b-pulse { 50% { transform: translate(-50%, -100%) scale(1.15); } }
 .b-note .fact { margin: 4px 0 6px; font-weight: 700; }
 .b-note .voice { margin: 4px 0; background: #fffaf0; border-radius: 6px; padding: 5px 8px; }
+
+/* 정책 카드 (4단계) */
+.b-hand.policy { align-items: stretch; }
+.b-tabs { display: flex; flex-direction: column; gap: 4px; background: var(--paper); border-radius: 12px; padding: 4px; box-shadow: var(--shadow); }
+.b-tabs button { position: relative; width: var(--tap); height: calc((var(--hand-h) - 8px - 5 * 4px) / 6); min-height: 30px; border: 0; border-radius: 8px; background: transparent; font-size: 17px; cursor: pointer; touch-action: manipulation; padding: 0; }
+.b-tabs button.sel { background: #ffcf4a; }
+.b-tabs button.alert::after { content: ""; position: absolute; right: 3px; top: 3px; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+.b-hand.policy .b-card { width: calc(var(--hand-w) + 8px); }
+.b-hand .b-card.on { border-color: #3e9b5a; }
+.b-hand .b-card .badge { position: absolute; top: -8px; right: -6px; background: #3e9b5a; color: #fff; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.b-hand.policy .b-card.sel { transform: translateY(-6px); }
+.b-hint .back { margin-top: 6px; color: #ffd7cf; }
+.b-hint .where, .b-hint .build { margin-top: 6px; color: #e8f2d8; }
+.b-hint .row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.b-hint .row button { min-height: var(--tap); border: 0; border-radius: 10px; padding: 0 12px; font-weight: 700; background: #fffaf0; color: var(--ink); cursor: pointer; touch-action: manipulation; }
+.b-hint .row button.on { background: #ffcf4a; }
+.b-hint .row button:disabled { opacity: 0.45; }
+.b-hint { max-width: 340px; line-height: 1.45; }
+.b-note .b-cta { margin-top: 8px; width: 100%; min-height: var(--tap); border: 0; border-radius: 8px; background: var(--ink); color: #fff; font-weight: 700; cursor: pointer; touch-action: manipulation; }
+.b-budget small { font-size: 11px; }
