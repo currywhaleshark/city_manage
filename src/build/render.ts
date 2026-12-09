@@ -2,7 +2,9 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { createBuilding, createBuildingMaterial, createConstruction, type Zone } from "./buildings";
+import { createBuilding, createBuildingMaterial, createConstruction, createFacility, type Zone } from "./buildings";
+import { FACILITY_TYPES, type FacilityKind } from "./facilities";
+import type { Satisfaction } from "./growth";
 import { ShapeBuilder } from "./buildings/shapes";
 import { BuildCity, CELL, DIRS, GRID, RIVER, cellCentre, cellIndex, worldToCell, type Lot } from "./city";
 import type { Traffic } from "./traffic";
@@ -37,6 +39,14 @@ export class BuildRenderer {
   private preview: THREE.InstancedMesh;
   private selection = new THREE.Group();
   private buildings = new Map<number, { mesh: THREE.Mesh; key: string }>();
+  private facilityMeshes = new Map<number, { mesh: THREE.Mesh; key: string }>();
+  private vacantMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, color: 0x8c8c8c });
+  /** Satisfaction map: buildings drawn in one colour per band. */
+  private bandMaterials = [0xd9533f, 0xec9a3c, 0xf2d24a, 0x6fbf73].map((c) => new THREE.MeshLambertMaterial({ color: c }));
+  private neutralMaterial = new THREE.MeshLambertMaterial({ color: 0xe8e6e0 });
+  private mapMode: "normal" | "satisfaction" = "normal";
+  private sats = new Map<number, Satisfaction>();
+  private rings = new THREE.Group();
   private carMeshes: THREE.InstancedMesh[] = [];
   private roadVersion = -1;
   private lotVersion = -1;
@@ -114,7 +124,7 @@ export class BuildRenderer {
     this.preview.count = 0;
     this.preview.renderOrder = 2;
     this.preview.position.y = 0.25;
-    this.scene.add(this.preview, this.selection);
+    this.scene.add(this.preview, this.selection, this.rings);
 
     this.setupCars();
     addEventListener("resize", () => this.resize(container));
@@ -124,6 +134,15 @@ export class BuildRenderer {
     this.camera.aspect = container.clientWidth / container.clientHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(container.clientWidth, container.clientHeight);
+  }
+
+  /** Ground point (metres) under a screen point. */
+  pickPoint(clientX: number, clientY: number) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hit = new THREE.Vector3();
+    return this.raycaster.ray.intersectPlane(this.groundPlane, hit) ? { x: hit.x, z: hit.z } : null;
   }
 
   /** Grid cell under a screen point, or null outside the map. */
@@ -272,7 +291,78 @@ export class BuildRenderer {
     this.trees.geometry = any ? s.build() : new THREE.BufferGeometry();
   }
 
+  /** Switch between the normal view and the satisfaction map. */
+  setMapMode(mode: "normal" | "satisfaction", sats: Map<number, Satisfaction>) {
+    this.mapMode = mode;
+    this.sats = sats;
+  }
+
+  private materialFor(lot: Lot): THREE.Material {
+    if (this.mapMode === "satisfaction") {
+      const score = this.sats.get(lot.id)?.score;
+      if (score === undefined || lot.stage !== "built") return this.neutralMaterial;
+      return this.bandMaterials[score < 35 ? 0 : score < 45 ? 1 : score < 60 ? 2 : 3];
+    }
+    return lot.stage === "built" && lot.occupants === 0 ? this.vacantMaterial : this.buildingMaterial;
+  }
+
+  /** Rings showing how far each facility of a kind reaches, plus one for a planned spot. */
+  showCoverage(city: BuildCity, kind: FacilityKind | null, planned: { x: number; z: number } | null = null) {
+    this.rings.clear();
+    if (!kind || !FACILITY_TYPES[kind].radius) return;
+    const t = FACILITY_TYPES[kind];
+    const ring = (cx: number, cz: number, color: number) => {
+      const r = t.radius * CELL;
+      const mesh = new THREE.Mesh(
+        new THREE.RingGeometry(r - 0.8, r, 64).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.8, depthWrite: false }),
+      );
+      const fill = new THREE.Mesh(
+        new THREE.CircleGeometry(r, 64).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.1, depthWrite: false }),
+      );
+      for (const m of [mesh, fill]) {
+        m.position.set(cx, 0.3, cz);
+        m.renderOrder = 3;
+        this.rings.add(m);
+      }
+    };
+    for (const f of city.facilities.values()) if (f.kind === kind) {
+      const c = city.facilityCentre(f);
+      ring(c.x, c.z, 0xffffff);
+    }
+    if (planned) {
+      const a = cellCentre(planned.x, planned.z);
+      const off = ((t.size - 1) * CELL) / 2;
+      ring(a.x + off, a.z + off, 0xffcf4a);
+    }
+  }
+
   private syncBuildings(city: BuildCity) {
+    for (const [id, b] of this.facilityMeshes)
+      if (!city.facilities.has(id)) {
+        this.scene.remove(b.mesh);
+        b.mesh.geometry.dispose();
+        this.facilityMeshes.delete(id);
+      }
+    for (const f of city.facilities.values()) {
+      const dir = city.facilityAccess(f)?.dir ?? 2;
+      const key = `${f.kind}${dir}`;
+      const old = this.facilityMeshes.get(f.id);
+      const material = this.mapMode === "satisfaction" ? this.neutralMaterial : city.unpaid ? this.vacantMaterial : this.buildingMaterial;
+      if (old?.key === key) {
+        old.mesh.material = material;
+        continue;
+      }
+      const mesh = old?.mesh ?? new THREE.Mesh(createFacility(f.kind, f.seed).geometry, material);
+      mesh.material = material;
+      mesh.castShadow = mesh.receiveShadow = true;
+      const c = city.facilityCentre(f);
+      mesh.position.set(c.x, 0, c.z);
+      mesh.rotation.y = FACING[dir];
+      if (!old) this.scene.add(mesh);
+      this.facilityMeshes.set(f.id, { mesh, key });
+    }
     for (const [id, b] of this.buildings)
       if (!city.lots.has(id)) {
         this.scene.remove(b.mesh);
@@ -283,16 +373,21 @@ export class BuildRenderer {
       const step = lot.stage === "construction" ? Math.floor(lot.progress * 4) : 9;
       const access = city.lotAccess(lot);
       const dir = access?.dir ?? 2;
+      const material = this.materialFor(lot);
       const key = `${lot.zone}${lot.level}${lot.size}${lot.stage}${step}${dir}`;
       const old = this.buildings.get(lot.id);
-      if (old?.key === key) continue;
+      if (old?.key === key) {
+        old.mesh.material = material;
+        continue;
+      }
       const built =
         lot.stage === "built"
           ? createBuilding(lot.zone, lot.level, lot.seed)
           : createConstruction([lot.size, lot.size], 3 + lot.level * (lot.size === 2 ? 9 : 3.2), 0.15 + lot.progress * 0.85);
-      const mesh = old?.mesh ?? new THREE.Mesh(undefined, this.buildingMaterial);
+      const mesh = old?.mesh ?? new THREE.Mesh(undefined, material);
       if (old) mesh.geometry.dispose();
       mesh.geometry = built.geometry;
+      mesh.material = material;
       mesh.castShadow = mesh.receiveShadow = true;
       const c = city.lotCentre(lot);
       mesh.position.set(c.x, 0, c.z);

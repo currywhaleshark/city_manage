@@ -1,11 +1,20 @@
 import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
 import type { Demand, Satisfaction, Totals } from "./growth";
 import type { Lot } from "./city";
+import { FACILITY_ORDER, FACILITY_TYPES, type FacilityKind } from "./facilities";
 
-export type Tool = "road" | "zone" | "clear" | null;
+export type Tool = "road" | "zone" | "clear" | "facility" | null;
+
+export interface BudgetInfo {
+  budget: number;
+  income: number;
+  upkeep: number;
+  unpaid: boolean;
+}
 
 export interface UIHandlers {
-  tool(tool: Tool, zone: Zone): void;
+  tool(tool: Tool, zone: Zone, facility: FacilityKind): void;
+  mapMode(on: boolean): void;
   pause(): void;
   speed(): void;
   closeLot(): void;
@@ -28,7 +37,8 @@ const ZONE_CARDS: { zone: Zone; emoji: string; text: string; color: string }[] =
 const HINTS: Record<Exclude<Tool, null>, string> = {
   road: "한 손가락으로 끌어서 곧은 길을 그려요. 두 손가락으로 지도를 움직여요.",
   zone: "길에 붙은 칸에는 작은 건물이 생겨요. 뒤 칸까지 칠해 두면 나중에 아파트 같은 큰 건물(2×2)을 지을 수 있어요.",
-  clear: "끌어서 고른 곳의 길·구역·건물을 지워요.",
+  clear: "끌어서 고른 곳의 길·구역·건물을 지워요. 쓴 돈은 돌아오지 않아요.",
+  facility: "길에 붙은 곳에 손가락을 대고 움직여 자리를 고른 뒤 떼면 지어져요. 동그라미는 시설이 돕는 범위예요.",
 };
 
 export class BuildUI {
@@ -48,6 +58,16 @@ export class BuildUI {
   readonly tip = el("div", "b-tip");
   private current: Tool = null;
   private zone: Zone = "residential";
+  private facility: FacilityKind = "park";
+  private budgetNote = el("div", "b-budget");
+  private mapBtn = el("button", "b-map", "🗺️ 만족도 지도");
+  private mapOn = false;
+  private legend = el(
+    "div",
+    "b-legend",
+    `만족도 <span><i style="background:#6fbf73"></i>좋아요</span><span><i style="background:#f2d24a"></i>보통</span><span><i style="background:#ec9a3c"></i>아무도 안 와요</span><span><i style="background:#d9533f"></i>떠나요</span>`,
+  );
+  private budget = 0;
   private demand: Demand | null = null;
   private shownDemand: Zone | null = null;
 
@@ -76,14 +96,22 @@ export class BuildUI {
       demand.appendChild(b);
     }
     this.demandNote.hidden = true;
-    board.append(title, this.stats, demand, this.demandNote);
+    this.mapBtn.onclick = () => {
+      this.mapOn = !this.mapOn;
+      this.mapBtn.classList.toggle("on", this.mapOn);
+      this.mapBtn.textContent = this.mapOn ? "🗺️ 지도 끄기" : "🗺️ 만족도 지도";
+      this.legend.hidden = !this.mapOn;
+      h.mapMode(this.mapOn);
+    };
+    this.legend.hidden = true;
+    board.append(title, this.stats, this.budgetNote, demand, this.demandNote, this.mapBtn);
 
     // 도구 카드
     const tools: { id: Tool | "locked"; emoji: string; name: string }[] = [
       { id: "road", emoji: "🛣️", name: "길" },
       { id: "zone", emoji: "🏠", name: "구역" },
       { id: "clear", emoji: "🧹", name: "지우기" },
-      { id: "locked", emoji: "🏫", name: "시설" },
+      { id: "facility", emoji: "🏫", name: "시설" },
       { id: "locked", emoji: "📜", name: "정책" },
       { id: "locked", emoji: "🗣️", name: "주민" },
     ];
@@ -108,15 +136,27 @@ export class BuildUI {
 
     this.tip.hidden = true;
     const rotate = el("div", "b-rotate", "📱↻<br />패드를 가로로 돌려 주세요");
-    this.root.append(board, this.goal, this.deck, this.hand, this.hint, this.note, clock, this.toastEl, this.tip, rotate);
+    this.root.append(board, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, clock, this.toastEl, this.tip, rotate);
   }
 
-  setTool(tool: Tool, zone = this.zone) {
+  setTool(tool: Tool, zone = this.zone, facility = this.facility) {
     this.current = tool;
     this.zone = zone;
+    this.facility = facility;
     this.deck.querySelectorAll<HTMLElement>(".b-card").forEach((b) => b.classList.toggle("sel", b.dataset.tool === tool));
     this.hand.innerHTML = "";
-    this.hand.hidden = tool !== "zone";
+    this.hand.hidden = tool !== "zone" && tool !== "facility";
+    if (tool === "facility")
+      for (const kind of FACILITY_ORDER) {
+        const t = FACILITY_TYPES[kind];
+        const b = el(
+          "button",
+          "b-card" + (kind === facility ? " sel" : "") + (t.cost > this.budget ? " poor" : ""),
+          `<span class="emoji">${t.emoji}</span><b>${t.name}</b><small>${t.text}</small><span class="cost">💰${t.cost}</span>`,
+        );
+        b.onclick = () => this.setTool("facility", zone, kind);
+        this.hand.appendChild(b);
+      }
     if (tool === "zone")
       for (const c of ZONE_CARDS) {
         const b = el(
@@ -128,18 +168,27 @@ export class BuildUI {
         this.hand.appendChild(b);
       }
     this.hint.hidden = !tool;
-    if (tool) this.hint.textContent = HINTS[tool];
-    this.h.tool(tool, zone);
+    if (tool) this.hint.textContent = tool === "facility" ? `${FACILITY_TYPES[facility].help} ${HINTS.facility}` : HINTS[tool];
+    this.h.tool(tool, zone, facility);
   }
 
-  update(t: Totals, d: Demand, avgSat: number | null) {
+  update(t: Totals, d: Demand, avgSat: number | null, money: BudgetInfo) {
     this.demand = d;
     const people = Math.round(t.households * 2.4);
+    const poorChanged = this.current === "facility" && FACILITY_ORDER.some((k) => (FACILITY_TYPES[k].cost > this.budget) !== (FACILITY_TYPES[k].cost > money.budget));
+    this.budget = money.budget;
     this.stats.innerHTML =
       `<div>👥 인구<br /><b>${people}명</b></div>` +
       `<div>💼 일자리<br /><b>${t.jobs}개</b></div>` +
-      `<div>🏠 가구<br /><b>${t.households}</b></div>` +
+      `<div>💰 예산<br /><b>${money.budget}</b></div>` +
       `<div>😊 만족도<br /><b>${avgSat === null ? "–" : avgSat}</b></div>`;
+    this.budgetNote.innerHTML = money.unpaid
+      ? "⚠️ 운영비를 못 내서 시설이 문을 닫았어요"
+      : money.income || money.upkeep
+        ? `오늘 아침 세금 <b>+${money.income}</b> · 운영비 <b>−${money.upkeep}</b>`
+        : "매일 아침 6시에 세금이 들어와요";
+    this.budgetNote.classList.toggle("warn", money.unpaid);
+    if (poorChanged) this.setTool("facility", this.zone, this.facility);
     for (const [zone, bar] of this.bars) {
       const v = d.value[zone];
       bar.style.height = `${Math.max(4, Math.round(Math.max(0, v) * 100))}%`;

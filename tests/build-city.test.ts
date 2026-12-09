@@ -122,3 +122,101 @@ test("same actions give the same city", () => {
   assert.equal(build(), build());
   assert.ok(GRID >= 40);
 });
+
+// ---------- phase 2: budget, facilities, vacancy ----------
+import { COSTS, FACILITY_TYPES } from "../src/build/facilities";
+import { payDay, MOVE_OUT } from "../src/build/growth";
+import { serialize, deserialize } from "../src/build/save";
+
+test("roads cost money and nothing is laid without enough budget", () => {
+  const city = new BuildCity();
+  assert.equal(city.budget, COSTS.start);
+  city.placeRoad(5, 20, 10, 20);
+  assert.equal(city.budget, COSTS.start - 5 * COSTS.road);
+  city.budget = 15;
+  assert.equal(city.placeRoad(10, 20, 15, 20), 0, "five cells need 50");
+  assert.equal(city.cell(12, 20)!.road, false);
+  assert.equal(city.budget, 15);
+});
+
+test("facilities need land next to a road, the sewage works needs the river, and they cost money", () => {
+  const city = new BuildCity();
+  city.placeRoad(5, 20, 24, 20);
+  assert.equal(city.canPlaceFacility("park", 8, 16).ok, false, "not touching a road");
+  assert.ok(city.placeFacility("park", 8, 19));
+  assert.equal(city.budget, COSTS.start - 19 * COSTS.road - FACILITY_TYPES.park.cost);
+  assert.equal(city.canPlaceFacility("sewage", 10, 21).reason, "강가에 지어야 해요");
+  assert.ok(city.placeFacility("sewage", 24, 21), "beside the river and the bridge road");
+  assert.equal(city.canPlaceFacility("library", 8, 19).ok, false, "cell taken");
+  city.budget = 10;
+  assert.equal(city.canPlaceFacility("school", 12, 21).reason, "예산이 부족해요");
+});
+
+test("a growing town without facilities stalls, and facilities let it grow again", () => {
+  const build = (withFacilities: boolean) => {
+    const city = new BuildCity(3);
+    city.budget = 100000;
+    city.placeRoad(5, 20, 25, 20);
+    city.placeRoad(12, 8, 12, 32);
+    city.placeRoad(20, 8, 20, 32);
+    city.paintZone(6, 14, 11, 26, "residential");
+    city.paintZone(13, 14, 19, 17, "commercial");
+    city.paintZone(13, 21, 19, 26, "residential");
+    city.paintZone(21, 21, 25, 30, "industrial");
+    if (withFacilities) {
+      assert.ok(city.placeFacility("school", 13, 18));
+      assert.ok(city.placeFacility("recycling", 21, 8));
+      assert.ok(city.placeFacility("library", 13, 27));
+    }
+    runHours(city, 24 * 5);
+    return totals(city).households;
+  };
+  const without = build(false), withF = build(true);
+  assert.ok(withF > without * 2, `with facilities ${withF}, without ${without}`);
+});
+
+test("upkeep is paid from morning taxes; without money facilities pause", () => {
+  const city = new BuildCity();
+  city.placeRoad(5, 20, 15, 20);
+  city.placeFacility("library", 8, 19);
+  const lot = city.addLot("residential", 9, 19, 1, 1, 0, 1);
+  lot.stage = "built";
+  city.budget = 0;
+  payDay(city);
+  assert.equal(city.lastIncome, COSTS.taxPerHousehold);
+  assert.equal(city.unpaid, true, "3 in taxes cannot pay upkeep 8");
+  assert.equal(context(city).facilities.library.length, 0, "a paused library helps nobody");
+  city.budget = 100;
+  payDay(city);
+  assert.equal(city.unpaid, false);
+  assert.equal(context(city).facilities.library.length, 1);
+});
+
+test("people leave a place they dislike and the building can stand empty", () => {
+  const city = new BuildCity();
+  city.placeRoad(5, 20, 15, 20);
+  // a house right next to big works
+  const house = city.addLot("residential", 8, 19, 1, 2, 0, 4);
+  house.stage = "built";
+  for (const x of [9, 10]) {
+    const works = city.addLot("industrial", x, 19, 1, 2, 0, 15);
+    works.stage = "built";
+  }
+  for (const x of [7, 8, 9]) {
+    const w = city.addLot("industrial", x, 21, 1, 2, 0, 15);
+    w.stage = "built";
+  }
+  assert.ok(satisfaction(city, context(city), "residential", house).score < MOVE_OUT);
+  runHours(city, 72);
+  assert.ok(city.lots.get(house.id)!.occupants < 4, "some households moved out");
+});
+
+test("a save keeps facilities and budget", () => {
+  const city = new BuildCity();
+  city.placeRoad(5, 20, 15, 20);
+  city.placeFacility("park", 8, 19);
+  const back = deserialize(JSON.parse(JSON.stringify(serialize(city))));
+  assert.equal(back.budget, city.budget);
+  assert.equal(back.facilities.size, 1);
+  assert.equal(back.cell(8, 19)!.facility, [...back.facilities.keys()][0]);
+});

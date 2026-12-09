@@ -1,5 +1,6 @@
 import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
-import { BuildCity, DIRS, GRID, cellIndex, singleMax, zoneMax, type Lot } from "./city";
+import { BuildCity, DIRS, GRID, RIVER, cellIndex, singleMax, zoneMax, type Lot } from "./city";
+import { COSTS, FACILITY_TYPES, SEWAGE_CAPACITY, type FacilityKind } from "./facilities";
 
 /**
  * Demand, satisfaction and growth of the build mode.
@@ -45,6 +46,8 @@ export const growThreshold = (level: number) => 55 + 8 * (level - 1);
 /** Game hours a building stands before it can be rebuilt bigger. */
 export const SETTLE_HOURS = 18;
 export const BUILD_HOURS = { new: 3, rebuild: 4, merge: 8 };
+/** Below this, people start moving out (shops close, workers leave). */
+export const MOVE_OUT = 35;
 
 export function capacity(zone: Zone, level: number, seed: number) {
   const [a, b] = ZONE_LEVELS[zone][level - 1].capacity;
@@ -107,12 +110,21 @@ export interface Context {
   homes: { x: number; z: number; n: number }[];
   /** 0..1 share of stopped cars per road cell, from the traffic model. */
   congestion?: Float32Array;
+  /** Working facilities (none while upkeep is unpaid), by kind. */
+  facilities: Record<FacilityKind, { x: number; z: number }[]>;
+  /** Share of households whose waste water reaches the river untreated (0..1). */
+  untreated: number;
 }
 
 const lotPoint = (lot: Lot) => ({ x: lot.x + (lot.size - 1) / 2, z: lot.z + (lot.size - 1) / 2 });
 
 export function context(city: BuildCity, congestion?: Float32Array): Context {
-  const ctx: Context = { totals: totals(city), shops: [], works: [], homes: [], congestion };
+  const facilities: Context["facilities"] = { school: [], park: [], library: [], community: [], recycling: [], sewage: [] };
+  if (!city.unpaid)
+    for (const f of city.facilities.values()) facilities[f.kind].push({ x: f.x + (f.size - 1) / 2, z: f.z + (f.size - 1) / 2 });
+  const t = totals(city);
+  const untreated = t.households > 0 ? Math.max(0, t.households - facilities.sewage.length * SEWAGE_CAPACITY) / t.households : 0;
+  const ctx: Context = { totals: t, shops: [], works: [], homes: [], congestion, facilities, untreated };
   for (const lot of city.lots.values()) {
     if (lot.stage !== "built" && lot.occupants === 0) continue;
     const p = { ...lotPoint(lot), n: lot.occupants };
@@ -155,8 +167,22 @@ export function satisfaction(
     if (shop <= 6) add("🛒", "가게가 가까워요", 10);
     else add("🛒", "장 볼 곳이 멀어요", -8);
     const work = nearest(ctx.works);
-    if (work <= 2.5) add("🏭", "공장 소리가 커요", -25);
-    else if (work <= 5) add("🏭", "공장이 가까워요", -10);
+    const parkNear = nearest(ctx.facilities.park) <= 3;
+    if (work <= 2.5) add("🏭", parkNear ? "공장 소리가 커요 (공원이 조금 막아 줘요)" : "공장 소리가 커요", parkNear ? -15 : -25);
+    else if (work <= 5) add("🏭", "공장이 가까워요", parkNear ? -4 : -10);
+    const f = ctx.facilities;
+    const hh = ctx.totals.households;
+    if (nearest(f.school) <= FACILITY_TYPES.school.radius) add("🏫", "학교가 가까워요", 12);
+    else if (hh >= 30) add("🏫", "학교가 멀어요", -10);
+    if (nearest(f.park) <= FACILITY_TYPES.park.radius) add("🌳", "공원이 가까워요", 8);
+    if (nearest(f.library) <= FACILITY_TYPES.library.radius) add("📚", "도서관이 가까워요", 6);
+    if (nearest(f.community) <= FACILITY_TYPES.community.radius) add("🏛️", "주민센터가 가까워요", 4);
+    const recycle = nearest(f.recycling);
+    if (recycle <= 2.5) add("♻️", "자원순환센터 냄새가 나요", -8);
+    else if (hh >= 20 && recycle > FACILITY_TYPES.recycling.radius) add("🗑️", "쓰레기를 가져가지 않아요", -12);
+    if (nearest(f.sewage) <= 2.5) add("💧", "하수처리시설이 가까워요", -6);
+    const river = p.x < RIVER.x0 ? RIVER.x0 - p.x : p.x > RIVER.x1 ? p.x - RIVER.x1 : 0;
+    if (hh > 60 && ctx.untreated > 0.05 && river <= 4) add("🤢", "강에서 냄새가 나요", -Math.round(4 + 10 * ctx.untreated));
     if (ctx.totals.households > 10 && ctx.totals.jobs < ctx.totals.households * 0.6)
       add("💼", "동네에 일할 곳이 적어요", -8);
     let trees = 0;
@@ -171,11 +197,15 @@ export function satisfaction(
     else add("👥", "손님이 적어요", -15);
     if (ctx.works.length) add("📦", "가까운 공장에서 물건이 와요", 5);
     else add("📦", "물건을 멀리서 가져와요", -5);
+    if (ctx.totals.households >= 20 && nearest(ctx.facilities.recycling) > FACILITY_TYPES.recycling.radius)
+      add("🗑️", "쓰레기를 가져가지 않아요", -8);
   } else {
     if (ctx.totals.households >= ctx.totals.jobs) add("👷", "일할 사람이 충분해요", 10);
     else add("👷", "일할 사람이 부족해요", -10);
     const home = nearest(ctx.homes);
     if (home <= 2.5) add("🏠", "집이 너무 가까워서 눈치가 보여요", -5);
+    if (ctx.totals.households >= 20 && nearest(ctx.facilities.recycling) > FACILITY_TYPES.recycling.radius)
+      add("🗑️", "쓰레기를 가져가지 않아요", -5);
   }
   const score = Math.max(0, Math.min(100, Math.round(base + reasons.reduce((s, r) => s + r.delta, 0))));
   return { score, reasons };
@@ -238,6 +268,7 @@ export interface HourResult {
 export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult {
   const news: string[] = [];
   city.hours += 1;
+  if (city.hours % 24 === 6) news.push(...payDay(city));
   // 1. construction
   for (const lot of city.lots.values()) {
     if (lot.stage !== "construction") continue;
@@ -313,5 +344,43 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
   ctx = context(city, congestion);
   const sats = new Map<number, Satisfaction>();
   for (const lot of city.lots.values()) sats.set(lot.id, satisfaction(city, ctx, lot.zone, lot));
-  return { demand: demand(ctx.totals), satisfaction: sats, news };
+  // 4. people move out of places they dislike, and back in when things improve
+  let leaving = 0;
+  for (const lot of city.lots.values()) {
+    if (lot.stage !== "built") continue;
+    const sat = sats.get(lot.id)!.score;
+    const cap = capacity(lot.zone, lot.level, lot.seed);
+    if (sat < MOVE_OUT && lot.occupants > 0 && city.rng.next() < 0.12) {
+      lot.occupants -= 1;
+      leaving++;
+      if (lot.occupants === 0) city.lotVersion++;
+    } else if (sat >= MOVE_IN && lot.occupants < cap && d.value[lot.zone] > 0.05 && city.rng.next() < 0.2) {
+      if (lot.occupants === 0) city.lotVersion++;
+      lot.occupants += 1;
+    }
+  }
+  if (leaving && city.hours % 6 === 0) news.push("😟 살기 불편해서 떠나는 사람이 생겼어요. 건물을 눌러 이유를 찾아보세요");
+  return { demand: demand(context(city, congestion).totals), satisfaction: sats, news };
+}
+
+/** Morning taxes in, facility upkeep out. Without enough money, facilities pause for the day. */
+export function payDay(city: BuildCity): string[] {
+  const t = totals(city);
+  let shops = 0, workers = 0;
+  for (const lot of city.lots.values())
+    if (lot.zone === "commercial") shops += lot.occupants;
+    else if (lot.zone === "industrial") workers += lot.occupants;
+  const income = t.households * COSTS.taxPerHousehold + shops * COSTS.taxPerShop + workers * COSTS.taxPerWorker;
+  const upkeep = [...city.facilities.values()].reduce((s, f) => s + FACILITY_TYPES[f.kind].upkeep, 0);
+  city.budget += income;
+  city.lastIncome = income;
+  city.lastUpkeep = upkeep;
+  const wasUnpaid = city.unpaid;
+  if (city.budget >= upkeep) {
+    city.budget -= upkeep;
+    city.unpaid = false;
+    return [wasUnpaid ? "✅ 운영비를 내서 시설이 다시 문을 열었어요" : `💰 세금 ${income}이 들어오고 운영비 ${upkeep}을 냈어요`];
+  }
+  city.unpaid = true;
+  return ["⚠️ 예산이 모자라 시설 운영비를 못 냈어요. 오늘은 시설이 문을 닫아요"];
 }

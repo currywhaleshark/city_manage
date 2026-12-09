@@ -1,5 +1,6 @@
 import { ZONE_LEVELS, type Zone } from "./buildings";
 import { CELL } from "./buildings/shapes";
+import { COSTS, FACILITY_TYPES, type Facility, type FacilityKind } from "./facilities";
 
 /**
  * State of a city the student builds from empty land: a square grid of cells,
@@ -33,6 +34,7 @@ export interface Cell {
   road: boolean;
   zone: Zone | null;
   lot: number | null;
+  facility: number | null;
   tree: boolean;
 }
 
@@ -92,6 +94,15 @@ export class BuildCity {
   readonly cells: Cell[] = [];
   readonly lots = new Map<number, Lot>();
   nextLotId = 1;
+  readonly facilities = new Map<number, Facility>();
+  nextFacilityId = 1;
+  /** Money for building and upkeep. There is no debt: without money nothing new is built. */
+  budget = COSTS.start;
+  /** True after a morning when upkeep could not be paid: facilities stop helping until it is. */
+  unpaid = false;
+  /** Last morning's taxes and upkeep, for the budget note. */
+  lastIncome = 0;
+  lastUpkeep = 0;
   /** Game time in hours since the city was founded (day 1, 07:00 = 7). */
   hours = 7;
   rng: Rng;
@@ -107,12 +118,22 @@ export class BuildCity {
     for (let z = 0; z < GRID; z++)
       for (let x = 0; x < GRID; x++) {
         const water = x >= RIVER.x0 && x <= RIVER.x1;
-        this.cells.push({ water, road: false, zone: null, lot: null, tree: !water && trees.next() < 0.12 });
+        this.cells.push({ water, road: false, zone: null, lot: null, facility: null, tree: !water && trees.next() < 0.12 });
       }
     // The outside roads at both edges and one bridge are there from the start.
     for (let x = 0; x <= 5; x++) this.setRoad(x, 20, true);
     for (let x = RIVER.x0 - 1; x <= RIVER.x1 + 1; x++) this.setRoad(x, 20, true);
     for (let x = GRID - 6; x < GRID; x++) this.setRoad(x, 20, true);
+  }
+
+  /** Cost of laying road on these cells (cells that already have road are free). */
+  roadCost(cells: { x: number; z: number }[]) {
+    let cost = 0;
+    for (const c of cells) {
+      const cell = this.cell(c.x, c.z);
+      if (cell && !cell.road) cost += cell.water ? COSTS.bridge : COSTS.road;
+    }
+    return cost;
   }
 
   /** Call after changing cells directly (e.g. when loading a save). */
@@ -135,6 +156,7 @@ export class BuildCity {
     c.tree = false;
     if (on) {
       if (c.lot !== null) this.removeLot(c.lot);
+      if (c.facility !== null) this.removeFacility(c.facility);
       c.zone = null;
     }
     this.roadVersion++;
@@ -154,10 +176,14 @@ export class BuildCity {
     return cells.filter((c) => inGrid(c.x, c.z));
   }
 
-  /** Lay a straight road. Returns the number of new road cells. */
+  /** Lay a straight road if the budget allows. Returns the number of new road cells. */
   placeRoad(ax: number, az: number, bx: number, bz: number) {
+    const line = BuildCity.straightLine(ax, az, bx, bz);
+    const cost = this.roadCost(line);
+    if (cost > this.budget) return 0;
+    this.budget -= cost;
     let n = 0;
-    for (const c of BuildCity.straightLine(ax, az, bx, bz))
+    for (const c of line)
       if (!this.cells[cellIndex(c.x, c.z)].road) {
         this.setRoad(c.x, c.z, true);
         n++;
@@ -234,7 +260,7 @@ export class BuildCity {
 
   canZone(x: number, z: number) {
     const c = this.cell(x, z);
-    return !!c && !c.water && !c.road && this.accessRoad(x, z) !== null;
+    return !!c && !c.water && !c.road && c.facility === null && this.accessRoad(x, z) !== null;
   }
 
   /** Paint a zone over a rectangle. Cells already holding another zone's lot are kept. */
@@ -245,7 +271,7 @@ export class BuildCity {
         if (!this.canZone(x, z)) continue;
         const c = this.cells[cellIndex(x, z)];
         if (c.zone === zone) continue;
-        if (c.lot !== null) continue;
+        if (c.lot !== null || c.facility !== null) continue;
         c.zone = zone;
         c.tree = false;
         n++;
@@ -265,6 +291,10 @@ export class BuildCity {
           this.removeLot(c.lot);
           n++;
         }
+        if (c.facility !== null) {
+          this.removeFacility(c.facility);
+          n++;
+        }
         if (c.zone) {
           c.zone = null;
           n++;
@@ -276,6 +306,75 @@ export class BuildCity {
       }
     if (n) this.lotVersion++;
     return n;
+  }
+
+  // ---------- facilities ----------
+
+  facilityCells(f: { x: number; z: number; size: number }) {
+    const out: { x: number; z: number }[] = [];
+    for (let dz = 0; dz < f.size; dz++) for (let dx = 0; dx < f.size; dx++) out.push({ x: f.x + dx, z: f.z + dz });
+    return out;
+  }
+
+  /** Whether a facility fits with its top-left cell at x/z, and why not. */
+  canPlaceFacility(kind: FacilityKind, x: number, z: number): { ok: boolean; reason?: string } {
+    const t = FACILITY_TYPES[kind];
+    let touchesRoad = false, touchesWater = false;
+    for (const c of this.facilityCells({ x, z, size: t.size })) {
+      const cell = this.cell(c.x, c.z);
+      if (!cell) return { ok: false, reason: "지도 밖이에요" };
+      if (cell.water) return { ok: false, reason: "강 위에는 지을 수 없어요" };
+      if (cell.road) return { ok: false, reason: "길 위에는 지을 수 없어요" };
+      if (cell.lot !== null || cell.facility !== null) return { ok: false, reason: "이미 건물이 있어요" };
+      for (const [dx, dz] of DIRS) {
+        const n = this.cell(c.x + dx, c.z + dz);
+        if (n?.road) touchesRoad = true;
+        if (n?.water && !n.road) touchesWater = true;
+      }
+    }
+    if (!touchesRoad) return { ok: false, reason: "길에 붙어 있어야 해요" };
+    if (t.nearWater && !touchesWater) return { ok: false, reason: "강가에 지어야 해요" };
+    if (t.cost > this.budget) return { ok: false, reason: "예산이 부족해요" };
+    return { ok: true };
+  }
+
+  placeFacility(kind: FacilityKind, x: number, z: number): Facility | null {
+    if (!this.canPlaceFacility(kind, x, z).ok) return null;
+    const t = FACILITY_TYPES[kind];
+    this.budget -= t.cost;
+    const f: Facility = { id: this.nextFacilityId++, kind, x, z, size: t.size, seed: cellIndex(x, z) * 17 + this.nextFacilityId };
+    this.facilities.set(f.id, f);
+    for (const c of this.facilityCells(f)) {
+      const cell = this.cells[cellIndex(c.x, c.z)];
+      cell.facility = f.id;
+      cell.zone = null;
+      cell.tree = false;
+    }
+    this.lotVersion++;
+    return f;
+  }
+
+  removeFacility(id: number) {
+    const f = this.facilities.get(id);
+    if (!f) return;
+    for (const c of this.facilityCells(f)) this.cells[cellIndex(c.x, c.z)].facility = null;
+    this.facilities.delete(id);
+    this.lotVersion++;
+  }
+
+  /** Road a facility faces. */
+  facilityAccess(f: Facility) {
+    for (const c of this.facilityCells(f)) {
+      const a = this.accessRoad(c.x, c.z, 1);
+      if (a) return a;
+    }
+    return null;
+  }
+
+  facilityCentre(f: Facility) {
+    const a = cellCentre(f.x, f.z);
+    const off = ((f.size - 1) * CELL) / 2;
+    return { x: a.x + off, z: a.z + off };
   }
 
   // ---------- lots ----------
@@ -308,6 +407,7 @@ export class BuildCity {
       cell.lot = lot.id;
       cell.zone = zone;
       cell.tree = false;
+      if (cell.facility !== null) this.removeFacility(cell.facility);
     }
     this.lotVersion++;
     return lot;

@@ -1,8 +1,9 @@
 import * as THREE from "three";
 import "./build.css";
 import { ZONE_NAMES, type Zone } from "./buildings";
-import { BuildCity, GRID, cellIndex, zoneMax } from "./city";
-import { context, demand, growthStatus, satisfaction, stepHour, totals, type HourResult } from "./growth";
+import { BuildCity, CELL, GRID, cellIndex, worldToCell, zoneMax } from "./city";
+import { FACILITY_TYPES, type FacilityKind } from "./facilities";
+import { MOVE_IN, context, demand, growthStatus, satisfaction, stepHour, totals, type HourResult } from "./growth";
 import { BuildRenderer, ZONE_COLORS } from "./render";
 import { clearLocal, loadLocal, saveLocal } from "./save";
 import { Traffic } from "./traffic";
@@ -24,6 +25,8 @@ class BuildGame {
   result: HourResult;
   tool: Tool = null;
   zone: Zone = "residential";
+  facility: FacilityKind = "park";
+  mapOn = false;
   selected: number | null = null;
   private startRoads: number;
   private pointers = new Map<number, { x: number; y: number }>();
@@ -36,7 +39,11 @@ class BuildGame {
     this.city = loadLocal() ?? new BuildCity();
     this.renderer = new BuildRenderer(view);
     this.ui = new BuildUI({
-      tool: (tool, zone) => this.setTool(tool, zone),
+      tool: (tool, zone, facility) => this.setTool(tool, zone, facility),
+      mapMode: (on) => {
+        this.mapOn = on;
+        this.renderer.setMapMode(on ? "satisfaction" : "normal", this.result.satisfaction);
+      },
       pause: () => {
         this.paused = !this.paused;
         this.refreshClock();
@@ -45,7 +52,10 @@ class BuildGame {
         this.speedIndex = (this.speedIndex + 1) % SPEEDS.length;
         this.refreshClock();
       },
-      closeLot: () => this.selectLot(null),
+      closeLot: () => {
+        this.selectLot(null);
+        if (this.tool !== "facility") this.renderer.showCoverage(this.city, null);
+      },
       reset: () => {
         clearLocal();
         this.city = new BuildCity();
@@ -80,7 +90,13 @@ class BuildGame {
       .filter(([id]) => this.city.lots.get(id)?.zone === "residential" && (this.city.lots.get(id)?.occupants ?? 0) > 0)
       .map(([, s]) => s.score);
     const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null;
-    this.ui.update(t, this.result.demand, avg);
+    this.ui.update(t, this.result.demand, avg, {
+      budget: this.city.budget,
+      income: this.city.lastIncome,
+      upkeep: this.city.lastUpkeep,
+      unpaid: this.city.unpaid,
+    });
+    if (this.mapOn) this.renderer.setMapMode("satisfaction", this.result.satisfaction);
     this.refreshGoal(t.households, t.jobs);
     if (this.selected !== null) this.selectLot(this.selected);
   }
@@ -94,6 +110,7 @@ class BuildGame {
     else if (!hasZone("residential")) html = "2. 🏠 <b>구역</b> 카드에서 <b>주거</b>를 골라 길 옆을 칠해 보세요";
     else if (households === 0) html = "3. ⏳ 첫 집이 지어지길 기다려요. 빠르기 버튼으로 시간을 빨리 보낼 수 있어요";
     else if (jobs === 0) html = "4. 💼 주민이 일할 곳이 필요해요. <b>상업</b>이나 <b>공업</b> 구역을 칠해 보세요";
+    else if (this.topComplaint()) html = `😐 주민 불만이 있어요: <b>${this.topComplaint()}</b> · 집을 눌러 이유를 보고 🏫 시설로 해결해 보세요`;
     else if (people < 200) html = `🎯 목표: 인구 <b>200명</b> 만들기 · 지금 ${people}명`;
     else if (![...city.lots.values()].some((l) => l.level >= zoneMax(l.zone)))
       html = "🎯 목표: <b>아파트나 큰 빌딩</b> 짓기 · 같은 구역 2×2칸이 필요해요";
@@ -101,14 +118,33 @@ class BuildGame {
     this.ui.setGoal(html);
   }
 
+  /** Most common complaint among unhappy homes, if enough homes are unhappy to slow growth. */
+  private topComplaint(): string | null {
+    const counts = new Map<string, number>();
+    let unhappy = 0, homes = 0;
+    for (const lot of this.city.lots.values()) {
+      if (lot.zone !== "residential" || lot.stage !== "built") continue;
+      homes++;
+      const sat = this.result.satisfaction.get(lot.id);
+      if (!sat || sat.score >= MOVE_IN + 5) continue;
+      unhappy++;
+      const worst = [...sat.reasons].sort((a, b) => a.delta - b.delta)[0];
+      if (worst && worst.delta < 0) counts.set(`${worst.icon} ${worst.text}`, (counts.get(`${worst.icon} ${worst.text}`) ?? 0) + 1);
+    }
+    if (homes < 4 || unhappy < homes * 0.3) return null;
+    return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  }
+
   private refreshClock() {
     this.ui.setClock(this.city.hours + this.frac, this.paused, SPEEDS[this.speedIndex]);
   }
 
-  private setTool(tool: Tool, zone: Zone) {
+  private setTool(tool: Tool, zone: Zone, facility: FacilityKind = this.facility) {
     this.tool = tool;
     this.zone = zone;
+    this.facility = facility;
     this.renderer.showGrid(tool !== null);
+    this.renderer.showCoverage(this.city, tool === "facility" ? facility : null);
     const c = this.renderer.controls;
     // with a tool, one finger builds and two fingers move the map; without, one finger pans
     c.touches.ONE = tool ? (null as unknown as THREE.TOUCH) : THREE.TOUCH.PAN;
@@ -136,12 +172,33 @@ class BuildGame {
     const name = ZONE_NAMES[zone].name;
     const access = this.city.accessRoad(x, z, 1);
     if (!this.city.frontsRoad(x, z))
-      this.ui.showText(
+      return this.ui.showText(
         `${name} 구역 · 뒤쪽 땅`,
         "길에 닿지 않아서 작은 건물은 못 지어요. 앞 칸 건물들이 다 자라면 이 땅까지 합쳐서 큰 건물(2×2)을 지어요.",
       );
-    else if (!access?.connected) this.ui.showText(`${name} 구역 · 빈 땅`, "🚧 앞길이 바깥 길과 이어지지 않았어요. 길을 이어 주세요.");
-    else this.ui.showText(`${name} 구역 · 빈 땅`, "이 구역이 필요하고 살기 좋으면 곧 건물이 들어와요. 수요 막대를 눌러 보세요.");
+    if (!access?.connected) return this.ui.showText(`${name} 구역 · 빈 땅`, "🚧 앞길이 바깥 길과 이어지지 않았어요. 길을 이어 주세요.");
+    const sat = satisfaction(this.city, context(this.city, this.traffic.congestion), zone, { x, z, size: 1 });
+    if (sat.score < MOVE_IN) {
+      const bad = sat.reasons.filter((r) => r.delta < 0).sort((a, b) => a.delta - b.delta).slice(0, 3);
+      return this.ui.showText(
+        `${name} 구역 · 빈 땅 😟 ${sat.score}`,
+        `살기 불편해서 아무도 오지 않아요. (${MOVE_IN} 이상이어야 와요)<br />${bad.map((r) => `${r.icon} ${r.text} ${r.delta}`).join("<br />")}`,
+      );
+    }
+    if (this.result.demand.value[zone] <= 0.05)
+      return this.ui.showText(`${name} 구역 · 빈 땅`, `지금은 ${name} 건물이 더 필요하지 않아요. 수요 막대를 눌러 이유를 보세요.`);
+    this.ui.showText(`${name} 구역 · 빈 땅 😊 ${sat.score}`, "살기 좋은 땅이라 곧 건물이 들어올 거예요.");
+  }
+
+  private showFacility(id: number) {
+    const f = this.city.facilities.get(id);
+    if (!f) return;
+    const t = FACILITY_TYPES[f.kind];
+    this.ui.showText(
+      `${t.emoji} ${t.name}`,
+      `${t.help}<br />${t.radius ? `돕는 범위: ${t.radius}칸 · ` : ""}운영비: 매일 ${t.upkeep}${this.city.unpaid ? "<br />⚠️ 운영비를 못 내서 오늘은 문을 닫았어요" : ""}`,
+    );
+    this.renderer.showCoverage(this.city, f.kind);
   }
 
   // ---------- input ----------
@@ -158,7 +215,7 @@ class BuildGame {
       if (e.pointerType === "mouse" && e.button !== 0) return;
       this.tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
       if (!this.tool) return;
-      const cell = this.renderer.pick(e.clientX, e.clientY);
+      const cell = this.tool === "facility" ? this.facilitySpot(e.clientX, e.clientY) : this.renderer.pick(e.clientX, e.clientY);
       if (!cell) return;
       canvas.setPointerCapture(e.pointerId);
       this.drag = { id: e.pointerId, start: cell, end: cell, sx: e.clientX, sy: e.clientY, moved: false };
@@ -167,7 +224,7 @@ class BuildGame {
     canvas.addEventListener("pointermove", (e) => {
       if (this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (!this.drag || this.drag.id !== e.pointerId) return;
-      const cell = this.renderer.pick(e.clientX, e.clientY);
+      const cell = this.tool === "facility" ? this.facilitySpot(e.clientX, e.clientY) : this.renderer.pick(e.clientX, e.clientY);
       if (cell) this.drag.end = cell;
       if (Math.hypot(e.clientX - this.drag.sx, e.clientY - this.drag.sy) > 6) this.drag.moved = true;
       this.updatePreview(e.clientX, e.clientY);
@@ -185,6 +242,7 @@ class BuildGame {
           const here = cell ? this.city.cell(cell.x, cell.z) : undefined;
           this.selectLot(here?.lot ?? null);
           if (cell && here?.zone && here.lot === null) this.showEmptyZone(cell.x, cell.z, here.zone);
+          if (here?.facility != null) this.showFacility(here.facility);
         }
       }
       this.tap = null;
@@ -196,9 +254,18 @@ class BuildGame {
     });
   }
 
+  /** Top-left cell of a facility centred under the finger. */
+  private facilitySpot(px: number, py: number) {
+    const size = FACILITY_TYPES[this.facility].size;
+    const p = this.renderer.pickPoint(px, py);
+    if (!p) return null;
+    return worldToCell(p.x - ((size - 1) * CELL) / 2, p.z - ((size - 1) * CELL) / 2);
+  }
+
   private dragCells() {
     const d = this.drag!;
     if (this.tool === "road") return BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z);
+    if (this.tool === "facility") return this.city.facilityCells({ x: d.end.x, z: d.end.z, size: FACILITY_TYPES[this.facility].size });
     const cells: { x: number; z: number }[] = [];
     for (let z = Math.min(d.start.z, d.end.z); z <= Math.max(d.start.z, d.end.z); z++)
       for (let x = Math.min(d.start.x, d.end.x); x <= Math.max(d.start.x, d.end.x); x++) cells.push({ x, z });
@@ -211,8 +278,16 @@ class BuildGame {
     let label = "";
     if (this.tool === "road") {
       const fresh = cells.filter((c) => !this.city.cell(c.x, c.z)!.road).length;
-      this.renderer.setPreview(cells.map((c) => ({ ...c, ok: true })), 0x9aa3ab);
-      label = `🛣️ 길 ${fresh}칸`;
+      const cost = this.city.roadCost(cells);
+      const ok = cost <= this.city.budget;
+      this.renderer.setPreview(cells.map((c) => ({ ...c, ok })), 0x9aa3ab);
+      label = `🛣️ 길 ${fresh}칸 · 💰${cost}${ok ? "" : " (예산 부족)"}`;
+    } else if (this.tool === "facility") {
+      const t = FACILITY_TYPES[this.facility];
+      const check = this.city.canPlaceFacility(this.facility, this.drag.end.x, this.drag.end.z);
+      this.renderer.setPreview(cells.map((c) => ({ ...c, ok: check.ok })), 0xffcf4a);
+      this.renderer.showCoverage(this.city, this.facility, this.drag.end);
+      label = check.ok ? `${t.emoji} ${t.name} · 💰${t.cost}` : `${t.emoji} ${check.reason}`;
     } else if (this.tool === "zone") {
       const marks = cells.map((c) => ({ ...c, ok: this.city.canZone(c.x, c.z) && this.city.cell(c.x, c.z)!.lot === null }));
       this.renderer.setPreview(marks, ZONE_COLORS[this.zone]);
@@ -231,7 +306,17 @@ class BuildGame {
   private applyDrag() {
     const d = this.drag!;
     const city = this.city;
-    if (this.tool === "road") {
+    if (this.tool === "facility") {
+      const check = city.canPlaceFacility(this.facility, d.end.x, d.end.z);
+      if (!check.ok) this.ui.toast(check.reason!);
+      else {
+        city.placeFacility(this.facility, d.end.x, d.end.z);
+        this.ui.toast(`${FACILITY_TYPES[this.facility].emoji} ${FACILITY_TYPES[this.facility].name}을(를) 지었어요`);
+      }
+      this.renderer.showCoverage(city, this.facility);
+    } else if (this.tool === "road") {
+      const cost = city.roadCost(BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z));
+      if (cost > city.budget) this.ui.toast(`예산이 부족해요 (💰${cost} 필요)`);
       const n = city.placeRoad(d.start.x, d.start.z, d.end.x, d.end.z);
       if (n) {
         const conn = city.connectedRoads();

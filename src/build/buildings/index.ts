@@ -5,6 +5,7 @@ import { createIndustrial, INDUSTRIAL_LEVELS, type IndustrialLevel } from "./ind
 
 export { CELL, createBuildingMaterial, type GeneratedBuilding } from "./shapes";
 export { createConstruction } from "./construction";
+export { createFacility } from "./facilities";
 
 export type Zone = "residential" | "commercial" | "industrial";
 
