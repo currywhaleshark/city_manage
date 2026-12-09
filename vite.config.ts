@@ -7,7 +7,8 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: {
-          groups: [{ name: "three", test: /node_modules[\\/]three[\\/]/ }],
+          // the glTF loader is only used by the build mode, so it stays in that mode's chunk
+          groups: [{ name: "three", test: /node_modules[\\/]three[\\/](?!examples[\\/]jsm[\\/]loaders)/ }],
         },
       },
     },
