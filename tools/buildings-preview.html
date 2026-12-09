@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>구역 건물 미리보기 · 도시 짓기 모드</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #cfe3c4; font-family: system-ui, "Malgun Gothic", sans-serif; word-break: keep-all; }
+      #view { position: fixed; inset: 0; }
+      #panel { position: fixed; left: 12px; top: 12px; background: #fffaf0ee; border-radius: 10px; padding: 10px 14px; font-size: 13px; line-height: 1.55; max-width: 320px; box-shadow: 0 2px 8px #0002; }
+      #panel b { font-size: 15px; }
+      #panel button { margin: 6px 6px 0 0; min-height: 40px; padding: 0 12px; border: 0; border-radius: 8px; background: #2f3a2b; color: #fff; font-weight: 700; cursor: pointer; }
+      #panel button.alt { background: #e7e0cf; color: #2f3a2b; }
+      #panel button.alt.on { background: #ffcf4a; }
+      .label { position: absolute; transform: translate(-50%, 0); font-size: 11px; color: #263; background: #ffffffd8; padding: 1px 6px; border-radius: 4px; white-space: nowrap; pointer-events: none; }
+      .group { font-size: 13px; font-weight: 700; color: #fff; background: #4a6b3a; }
+    </style>
+  </head>
+  <body>
+    <div id="view"></div>
+    <div id="panel">
+      <b>구역 건물 — 코드로 만든 단계</b><br />
+      1칸 = 8m. 같은 단계도 칸마다 색·모양이 조금씩 달라요.<br />
+      <span id="stats"></span><br />
+      <button class="alt" data-zone="residential">🏠 주거</button>
+      <button class="alt" data-zone="commercial">🏪 상업</button>
+      <button class="alt" data-zone="industrial">🏭 공업</button><br />
+      <button id="reseed">변형 다시 뽑기</button>
+      <button class="alt" data-view="rows">단계 비교</button>
+      <button class="alt" data-view="rebuild">재건축 과정</button>
+      <button class="alt" data-view="street">동네 거리</button>
+    </div>
+    <script type="module">
+      import * as THREE from "three";
+      import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+      import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+      import { createBuilding, createConstruction, createBuildingMaterial, ZONE_LEVELS, ZONE_NAMES, CELL } from "/src/build/buildings/index.ts";
+
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      renderer.setSize(innerWidth, innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      document.getElementById("view").appendChild(renderer.domElement);
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color("#cfe3c4");
+      const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 1, 3000);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      scene.add(new THREE.HemisphereLight("#fffaf0", "#7d9070", 1.6));
+      const sun = new THREE.DirectionalLight("#fff1d6", 2.5);
+      sun.castShadow = true;
+      sun.shadow.mapSize.set(4096, 4096);
+      Object.assign(sun.shadow.camera, { left: -160, right: 160, top: 160, bottom: -160, far: 600 });
+      scene.add(sun, sun.target);
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(2000, 2000), new THREE.MeshLambertMaterial({ color: "#c4dbb2" }));
+      ground.rotation.x = -Math.PI / 2;
+      ground.receiveShadow = true;
+      scene.add(ground);
+
+      const material = createBuildingMaterial();
+      const world = new THREE.Group();
+      scene.add(world);
+      const labels = [];
+      const label = (text, x, z, cls = "") => {
+        const el = document.createElement("div");
+        el.className = "label " + cls;
+        el.textContent = text;
+        document.body.appendChild(el);
+        labels.push({ el, pos: new THREE.Vector3(x, 0, z) });
+      };
+      const clear = () => {
+        world.traverse((o) => o.isMesh && o.geometry.dispose());
+        world.clear();
+        labels.forEach((l) => l.el.remove());
+        labels.length = 0;
+      };
+      let tris = 0, count = 0;
+      const place = (b, x, z, rot = 0) => {
+        const mesh = new THREE.Mesh(b.geometry, material);
+        mesh.castShadow = mesh.receiveShadow = true;
+        mesh.position.set(x, 0, z);
+        mesh.rotation.y = rot;
+        world.add(mesh);
+        tris += b.geometry.getAttribute("position").count / 3;
+        count++;
+        return mesh;
+      };
+      const loader = new GLTFLoader();
+      const kit = (name, x, z, rot = 0) =>
+        loader.load(`/assets/polyfork/${name}.glb`, (g) => {
+          g.scene.traverse((o) => o.isMesh && (o.castShadow = o.receiveShadow = true));
+          g.scene.position.set(x, name.includes("tile") ? 0.05 : 0, z);
+          g.scene.rotation.y = rot;
+          world.add(g.scene);
+        });
+
+      let seedBase = 1;
+      let zone = "residential";
+      const views = {
+        rows() {
+          const levels = ZONE_LEVELS[zone];
+          levels.forEach((info, i) => {
+            const level = i + 1;
+            const z = -60 + (levels.length - level) * 26;
+            const cap = info.capacity[0] === info.capacity[1] ? `${info.capacity[0]}` : `${info.capacity[0]}~${info.capacity[1]}`;
+            label(`${level}단계 · ${info.name} · ${cap}${ZONE_NAMES[zone].unit}`, -30, z, "group");
+            let x = -10;
+            for (let n = 0; n < (info.cells[0] === 2 ? 3 : 5); n++) {
+              const b = createBuilding(zone, level, seedBase * 100 + n);
+              const w = b.cells[0] * CELL;
+              place(b, x + w / 2, z);
+              label(`${b.height.toFixed(0)}m`, x + w / 2, z + (b.cells[1] * CELL) / 2 + 1);
+              x += w + 4;
+            }
+          });
+          frame(new THREE.Vector3(20, 0, -60 + (levels.length - 1) * 13), 150);
+        },
+        rebuild() {
+          const levels = ZONE_LEVELS[zone];
+          const steps = [];
+          levels.forEach((info, i) => {
+            if (i > 0) {
+              const next = createBuilding(zone, i + 1, seedBase);
+              const merged = info.cells[0] > levels[i - 1].cells[0];
+              steps.push([merged ? "옆 칸과 합쳐 공사" : "공사 중", () => createConstruction(info.cells, next.height * 0.85, 0.5)]);
+            }
+            steps.push([`${i + 1}단계 ${info.name}`, () => createBuilding(zone, i + 1, seedBase)]);
+          });
+          let x = -40;
+          for (const [name, make] of steps) {
+            const b = make();
+            const w = b.cells[0] * CELL;
+            place(b, x + w / 2, b.cells[1] === 2 ? -CELL / 2 : 0);
+            label(name, x + w / 2, CELL / 2 + 2);
+            x += w + 5;
+          }
+          frame(new THREE.Vector3(x / 2 - 20, 0, 0), 110);
+        },
+        street() {
+          // main road along x; shops face it on the north, homes on the south;
+          // a side road at x = 8; works beyond the river-side end in the east
+          for (let x = -64; x <= 96; x += CELL) kit("street-tile-c7e3cf", x, 0);
+          for (let z = -48; z <= 48; z += CELL) if (z !== 0) kit("street-tile-c7e3cf", 8, z, Math.PI / 2);
+          const north = [["commercial", 1], ["commercial", 2], ["commercial", 3], ["residential", 2], ["commercial", 2], null, ["commercial", 3], ["commercial", 1], ["commercial", 2], ["residential", 3]];
+          const south = [["residential", 2], ["residential", 1], ["residential", 1], ["residential", 3], ["commercial", 1], null, ["residential", 1], ["residential", 2], ["residential", 1], ["residential", 3]];
+          north.forEach((lot, i) => lot && place(createBuilding(lot[0], lot[1], seedBase * 31 + i), -56 + i * CELL, -CELL, 0));
+          south.forEach((lot, i) => lot && place(createBuilding(lot[0], lot[1], seedBase * 57 + i), -56 + i * CELL, CELL, Math.PI));
+          place(createBuilding("commercial", 4, seedBase * 3), -28, -CELL * 2.5, 0);
+          place(createBuilding("residential", 4, seedBase * 5), -28, CELL * 2.5, Math.PI);
+          place(createBuilding("residential", 1, seedBase * 9), 0, -CELL * 2, Math.PI / 2);
+          place(createBuilding("residential", 2, seedBase * 11), 0, -CELL * 3, Math.PI / 2);
+          place(createBuilding("residential", 1, seedBase * 13), 16, CELL * 2, -Math.PI / 2);
+          place(createConstruction([1, 1], 14, 0.4), 16, CELL * 3, -Math.PI / 2);
+          // industrial area at the east end
+          place(createBuilding("industrial", 1, seedBase * 19), 72, -CELL, 0);
+          place(createBuilding("industrial", 2, seedBase * 23), 80, -CELL, 0);
+          place(createBuilding("industrial", 2, seedBase * 29), 72, CELL, Math.PI);
+          place(createBuilding("industrial", 1, seedBase * 37), 80, CELL, Math.PI);
+          place(createBuilding("industrial", 3, seedBase * 41), 92, -CELL * 1.5, 0);
+          place(createBuilding("industrial", 3, seedBase * 43), 92, CELL * 1.5, Math.PI);
+          kit("compact-hatchback-386417", -20, -1.8, Math.PI / 2);
+          kit("city-bus-49fd97", 30, 1.8, -Math.PI / 2);
+          kit("delivery-truck-a9537e", 60, -1.8, Math.PI / 2);
+          kit("garbage-truck-a7ffbf", 6.2, -24, 0);
+          for (const x of [-60, -36, -12, 36, 52]) kit("street-tree-0d33f3", x, -4.6);
+          frame(new THREE.Vector3(16, 0, 0), 150);
+        },
+      };
+      function frame(target, dist) {
+        controls.target.copy(target);
+        camera.position.set(target.x - dist * 0.55, dist * 0.75, target.z + dist * 0.95);
+        sun.position.set(target.x - 70, 140, target.z + 80);
+        sun.target.position.copy(target);
+        controls.update();
+      }
+      let current = "rows";
+      function show(name) {
+        current = name;
+        clear();
+        tris = 0; count = 0;
+        views[name]();
+        document.getElementById("stats").textContent = `코드로 만든 건물 ${count}채 · ${Math.round(tris).toLocaleString()} 폴리곤 · 재질 1개`;
+      }
+      document.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+      const markZone = () => document.querySelectorAll("[data-zone]").forEach((b) => b.classList.toggle("on", b.dataset.zone === zone));
+      document.querySelectorAll("[data-zone]").forEach((b) =>
+        b.addEventListener("click", () => {
+          zone = b.dataset.zone;
+          markZone();
+          show(current === "street" ? "rows" : current);
+        }),
+      );
+      markZone();
+      document.getElementById("reseed").addEventListener("click", () => { seedBase++; show(current); });
+      show("rows");
+
+      const v = new THREE.Vector3();
+      renderer.setAnimationLoop(() => {
+        renderer.render(scene, camera);
+        for (const { el, pos } of labels) {
+          v.copy(pos).project(camera);
+          el.style.display = v.z > 1 ? "none" : "block";
+          el.style.left = `${(v.x * 0.5 + 0.5) * innerWidth}px`;
+          el.style.top = `${(-v.y * 0.5 + 0.5) * innerHeight}px`;
+        }
+      });
+      addEventListener("resize", () => {
+        camera.aspect = innerWidth / innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+      });
+    </script>
+  </body>
+</html>
