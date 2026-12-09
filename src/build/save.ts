@@ -1,0 +1,100 @@
+import type { Zone } from "./buildings";
+import { BuildCity, GRID, type Lot } from "./city";
+import { COSTS, type Facility } from "./facilities";
+
+/** Saved build-mode city. Cars are not saved; they set off again after loading. */
+export interface BuildSave {
+  version: 1;
+  grid: number;
+  hours: number;
+  rng: number;
+  nextLotId: number;
+  roads: string;
+  zones: string;
+  trees: string;
+  lots: Lot[];
+  /** Added in phase 2; older saves start with the default budget and no facilities. */
+  facilities?: Facility[];
+  nextFacilityId?: number;
+  budget?: number;
+  unpaid?: boolean;
+  lastIncome?: number;
+  lastUpkeep?: number;
+}
+
+const KEY = "our-town-build-v1";
+const ZONE_CODE: Record<Zone, string> = { residential: "r", commercial: "c", industrial: "i" };
+const CODE_ZONE: Record<string, Zone> = { r: "residential", c: "commercial", i: "industrial" };
+
+export function serialize(city: BuildCity): BuildSave {
+  return {
+    version: 1,
+    grid: GRID,
+    hours: city.hours,
+    rng: city.rng.state,
+    nextLotId: city.nextLotId,
+    roads: city.cells.map((c) => (c.road ? "1" : "0")).join(""),
+    zones: city.cells.map((c) => (c.zone ? ZONE_CODE[c.zone] : ".")).join(""),
+    trees: city.cells.map((c) => (c.tree ? "1" : "0")).join(""),
+    lots: [...city.lots.values()].map((l) => ({ ...l })),
+    facilities: [...city.facilities.values()].map((f) => ({ ...f })),
+    nextFacilityId: city.nextFacilityId,
+    budget: city.budget,
+    unpaid: city.unpaid,
+    lastIncome: city.lastIncome,
+    lastUpkeep: city.lastUpkeep,
+  };
+}
+
+export function deserialize(data: BuildSave): BuildCity {
+  if (data.version !== 1 || data.grid !== GRID) throw new Error("다른 형식의 저장 기록이에요.");
+  const city = new BuildCity();
+  city.hours = data.hours;
+  city.rng.state = data.rng;
+  city.nextLotId = data.nextLotId;
+  city.cells.forEach((c, i) => {
+    c.road = data.roads[i] === "1";
+    c.zone = CODE_ZONE[data.zones[i]] ?? null;
+    c.tree = data.trees[i] === "1";
+    c.lot = null;
+    c.facility = null;
+  });
+  city.lots.clear();
+  for (const lot of data.lots) {
+    city.lots.set(lot.id, { ...lot });
+    for (const c of city.lotCells(lot)) city.cells[c.z * GRID + c.x].lot = lot.id;
+  }
+  city.facilities.clear();
+  for (const f of data.facilities ?? []) {
+    city.facilities.set(f.id, { ...f });
+    for (const c of city.facilityCells(f)) city.cells[c.z * GRID + c.x].facility = f.id;
+  }
+  city.nextFacilityId = data.nextFacilityId ?? 1;
+  city.budget = data.budget ?? COSTS.start;
+  city.unpaid = data.unpaid ?? false;
+  city.lastIncome = data.lastIncome ?? 0;
+  city.lastUpkeep = data.lastUpkeep ?? 0;
+  city.markChanged();
+  return city;
+}
+
+export function saveLocal(city: BuildCity) {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(serialize(city)));
+  } catch {
+    /* storage full or blocked: keep playing */
+  }
+}
+
+export function loadLocal(): BuildCity | null {
+  try {
+    const raw = localStorage.getItem(KEY);
+    return raw ? deserialize(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearLocal() {
+  localStorage.removeItem(KEY);
+}

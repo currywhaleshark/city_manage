@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>에셋 미리보기 · 도시 짓기 모드</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #e7ecdf; font-family: system-ui, "Malgun Gothic", sans-serif; }
+      #view { position: fixed; inset: 0; }
+      #legend { position: fixed; left: 12px; top: 12px; background: #fffdf6e6; border-radius: 10px; padding: 10px 14px; font-size: 13px; line-height: 1.5; max-width: 300px; box-shadow: 0 2px 8px #0002; }
+      #legend b { font-size: 14px; }
+      .label { position: absolute; transform: translate(-50%, 0); font-size: 11px; color: #263; background: #ffffffd0; padding: 1px 5px; border-radius: 4px; white-space: nowrap; pointer-events: none; }
+      .group { font-size: 13px; font-weight: 700; color: #fff; background: #4a6b3a; }
+    </style>
+  </head>
+  <body>
+    <div id="view"></div>
+    <div id="legend">
+      <b>도시 짓기 모드 에셋 미리보기</b><br />
+      바닥 격자 1칸 = 8m (게임의 1칸)<br />
+      줄마다 게임에서 쓸 역할을 묶었어요.<br />
+      드래그 회전 · 휠 확대 · 오른쪽 드래그 이동<br />
+      <span id="status">불러오는 중…</span>
+    </div>
+    <script type="module">
+      import * as THREE from "three";
+      import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+      import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+
+      const CELL = 8;
+      const ROWS = [
+        ["🏠 주거 1→3단계", ["narrow-walk-up-41f10c", "brownstone-row-house-1b84fd", "brick-tenement-7d2014", "corner-tenement-92fb62", "prewar-apartment-house-1081a6", "postwar-apartment-slab-cee5f9"]],
+        ["🏪 상업 1→3단계", ["street-diner-40fc87", "corner-shop-5aec8c", "one-storey-shop-row-83c958", "movie-theater-40eeef", "department-store-ffbd58", "office-tower-1538cc", "art-deco-setback-tower-b3a788"]],
+        ["🏭 공업 후보", ["auto-repair-garage-b91464", "cast-iron-loft-b04b5a"]],
+        ["🏛️ 시설", ["public-school-19ade5", "fire-station-e2b756", "parking-garage-6e4f2c", "classical-bank-04954e", "brick-church-322885"]],
+        ["🚧 공사 중", ["construction-hoarding-c286ac", "scaffolding-section-6554c0", "construction-dumpster-2de7ae"]],
+        ["🚗 차량", ["compact-hatchback-386417", "yellow-cab-8df4a0", "town-car-56eeb6", "delivery-truck-a9537e", "garbage-truck-a7ffbf", "city-bus-49fd97", "police-cruiser-a2d25e", "fire-engine-7d476b", "food-truck-3c4e0e"]],
+        ["🛣️ 길과 거리", ["street-tile-c7e3cf", "sidewalk-tile-4dfa7b", "plaza-tile-23b48e", "curb-strip-28e992", "street-tree-0d33f3", "street-lamp-136745", "traffic-light-b217a2", "bus-shelter-f786b4", "park-bench-dc8b62", "metal-trash-can-f57043", "wire-trash-basket-269c1c"]],
+      ];
+
+      const view = document.getElementById("view");
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      renderer.setSize(innerWidth, innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      view.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color("#e7ecdf");
+      const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.5, 2000);
+      camera.position.set(60, 120, 190);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(60, 0, 40);
+      controls.update();
+
+      scene.add(new THREE.HemisphereLight("#fffaf0", "#8a9a78", 1.6));
+      const sun = new THREE.DirectionalLight("#fff3dc", 2.2);
+      sun.position.set(-80, 140, 100);
+      sun.castShadow = true;
+      sun.shadow.mapSize.set(2048, 2048);
+      Object.assign(sun.shadow.camera, { left: -150, right: 250, top: 150, bottom: -150, far: 500 });
+      sun.target.position.set(60, 0, 40);
+      scene.add(sun, sun.target);
+
+      const grid = new THREE.GridHelper(CELL * 40, 40, "#9aa98a", "#c3ccb6");
+      grid.position.set(60, 0.01, 40);
+      scene.add(grid);
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(CELL * 40, CELL * 40), new THREE.MeshLambertMaterial({ color: "#dfe6d4" }));
+      ground.rotation.x = -Math.PI / 2;
+      ground.position.set(60, 0, 40);
+      ground.receiveShadow = true;
+      scene.add(ground);
+
+      const labels = [];
+      const addLabel = (text, pos, cls = "") => {
+        const el = document.createElement("div");
+        el.className = "label " + cls;
+        el.textContent = text;
+        document.body.appendChild(el);
+        labels.push({ el, pos });
+      };
+
+      const loader = new GLTFLoader();
+      let loaded = 0, total = ROWS.reduce((n, r) => n + r[1].length, 0), tris = 0;
+      const status = document.getElementById("status");
+
+      ROWS.forEach(([title, names], row) => {
+        const z = -40 + row * 24;
+        addLabel(title, new THREE.Vector3(-40, 0, z), "group");
+        let x = -20;
+        names.forEach((name) => {
+          const slotX = x;
+          loader.load(`/assets/polyfork/${name}.glb`, (gltf) => {
+            const obj = gltf.scene;
+            obj.traverse((o) => {
+              if (o.isMesh) {
+                o.castShadow = o.receiveShadow = true;
+                const g = o.geometry;
+                tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
+              }
+            });
+            const box = new THREE.Box3().setFromObject(obj);
+            const size = box.getSize(new THREE.Vector3());
+            obj.position.set(slotX + size.x / 2 - (box.min.x + size.x / 2), -box.min.y, z - (box.min.z + size.z / 2));
+            scene.add(obj);
+            const short = name.replace(/-[0-9a-f]{6}$/, "");
+            addLabel(`${short} ${size.x.toFixed(0)}×${size.z.toFixed(0)}m`, new THREE.Vector3(slotX + size.x / 2, 0, z + size.z / 2 + 2));
+            loaded++;
+            status.textContent = `${loaded}/${total}개 · 합계 ${Math.round(tris).toLocaleString()} 폴리곤`;
+          });
+          x += 22;
+        });
+      });
+
+      const v = new THREE.Vector3();
+      renderer.setAnimationLoop(() => {
+        renderer.render(scene, camera);
+        for (const { el, pos } of labels) {
+          v.copy(pos).project(camera);
+          const hidden = v.z > 1;
+          el.style.display = hidden ? "none" : "block";
+          el.style.left = `${(v.x * 0.5 + 0.5) * innerWidth}px`;
+          el.style.top = `${(-v.y * 0.5 + 0.5) * innerHeight}px`;
+        }
+      });
+      addEventListener("resize", () => {
+        camera.aspect = innerWidth / innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+      });
+    </script>
+  </body>
+</html>

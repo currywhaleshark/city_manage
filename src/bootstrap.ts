@@ -1,10 +1,9 @@
 import "./styles.css";
 
 // Keep the loading view usable while the independently cached 3D code loads.
+const mode = new URLSearchParams(location.search).get("mode");
 void (
-  new URLSearchParams(location.search).get("mode") === "lab"
-    ? import("./main")
-    : import("./live")
+  mode === "lab" ? import("./main") : mode === "build" ? import("./build/main") : import("./live")
 ).catch((error: unknown) => {
   console.error(error);
   if (document.querySelector(".webgl-error")) return;
