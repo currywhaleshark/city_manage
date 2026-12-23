@@ -17,18 +17,19 @@ function pay(city: BuildCity, cost: number) {
 
 /** Tap on a junction: put up a signal, change its timing, or take it down after the last timing. */
 export function tapSignal(city: BuildCity, x: number, z: number): PolicyResult {
-  if (!city.isJunction(x, z)) return fail("🚦 신호등은 길이 셋이나 넷 만나는 교차로에만 세워요");
-  const i = cellIndex(x, z);
+  if (!city.cell(x, z)?.road) return fail("🚦 신호등은 교차로에 세워요");
+  const i = city.roads.nodes[cellIndex(x, z)];
+  if ((city.roads.links.get(i)?.length ?? 0) < 3) return fail("🚦 신호등은 길이 셋이나 넷 만나는 교차로에만 세워요");
   const signals = city.policies.signals;
   const mode = signals.get(i);
   if (mode === undefined) {
     if (!pay(city, POLICY_TYPES.signal.cost)) return fail(`예산이 부족해요 (💰${POLICY_TYPES.signal.cost} 필요)`);
     signals.set(i, 0);
-    return { ok: true, msg: `🚦 신호등을 세웠어요 · ${SIGNAL_MODES[0]}` };
+    return { ok: true, msg: "🚦 신호등을 세웠어요 · 좌회전할 차가 기다리면 초록 화살표가 켜져요" };
   }
   if (mode < 2) {
     signals.set(i, (mode + 1) as SignalMode);
-    return { ok: true, msg: `🚦 초록불: ${SIGNAL_MODES[mode + 1]}` };
+    return { ok: true, msg: `🚦 직진 신호 · ${SIGNAL_MODES[mode + 1]}` };
   }
   signals.delete(i);
   return { ok: true, msg: "🚦 신호등을 없앴어요" };

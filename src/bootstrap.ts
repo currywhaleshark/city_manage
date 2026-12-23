@@ -2,9 +2,13 @@ import "./styles.css";
 
 // Keep the loading view usable while the independently cached 3D code loads.
 const mode = new URLSearchParams(location.search).get("mode");
-void (
-  mode === "lab" ? import("./main") : mode === "build" ? import("./build/main") : import("./live")
-).catch((error: unknown) => {
+// Separate loaders keep Vite's CSS preload list specific to each mode.
+const loaders = {
+  lab: () => import("./main"),
+  build: () => import("./build/main"),
+  live: () => import("./live"),
+};
+void loaders[mode === "lab" || mode === "build" ? mode : "live"]().catch((error: unknown) => {
   console.error(error);
   if (document.querySelector(".webgl-error")) return;
   document.querySelector("#app")!.innerHTML =

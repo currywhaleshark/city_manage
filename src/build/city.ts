@@ -4,6 +4,9 @@ import { COSTS, FACILITY_TYPES, type Facility, type FacilityKind } from "./facil
 import { emptyServices, type Services } from "./services";
 import { emptyPolicies, type PolicyState } from "./policies";
 import { emptyCommunity, type CommunityState } from "./community";
+import type { Tower } from "./estate";
+import { NeighbourhoodMap, type NeighbourhoodSave } from "./neighbourhoods";
+import { roadNetwork, sectionCells, type Section } from "./roads";
 
 /**
  * State of a city the student builds from empty land: a square grid of cells,
@@ -35,6 +38,9 @@ export const DIRS: readonly [number, number][] = [
 export interface Cell {
   water: boolean;
   road: boolean;
+  /** Wide cross-sections running east-west and north-south. Both at a crossing. */
+  x?: Section;
+  z?: Section;
   zone: Zone | null;
   lot: number | null;
   facility: number | null;
@@ -67,6 +73,7 @@ export interface Lot {
   garbage?: number;
   /** Condition agreed at a rebuild meeting (phase 5). */
   rebuild?: "low" | "garden";
+  tower?: Tower;
 }
 
 export const cellIndex = (x: number, z: number) => z * GRID + x;
@@ -116,16 +123,31 @@ export class BuildCity {
   policies: PolicyState = emptyPolicies();
   /** Trust, meetings, the residents' council and the participatory budget (phase 5). */
   community: CommunityState = emptyCommunity();
+  private readonly villageMap: NeighbourhoodMap;
+  get neighbourhoods() {
+    this.villageMap.update(this);
+    return this.villageMap;
+  }
   /** Game time in hours since the city was founded (day 1, 07:00 = 7). */
   hours = 7;
   rng: Rng;
   /** Bumped whenever roads change, so derived data can be refreshed. */
   roadVersion = 0;
+  private networkVersion = -1;
+  private network!: ReturnType<typeof roadNetwork>;
+  get roads() {
+    if (this.networkVersion !== this.roadVersion) {
+      this.network = roadNetwork(this);
+      this.networkVersion = this.roadVersion;
+    }
+    return this.network;
+  }
   /** Bumped whenever zones or lots change. */
   lotVersion = 0;
   private connected: Uint8Array | null = null;
 
-  constructor(seed = 2026) {
+  constructor(seed = 2026, neighbourhoods?: NeighbourhoodSave) {
+    this.villageMap = new NeighbourhoodMap(neighbourhoods);
     this.rng = new Rng(seed);
     const trees = new Rng(seed ^ 0x9e3779b9);
     for (let z = 0; z < GRID; z++)
@@ -160,6 +182,15 @@ export class BuildCity {
     return inGrid(x, z) ? this.cells[cellIndex(x, z)] : undefined;
   }
 
+  estateAt(x: number, z: number) {
+    return this.community.redevelopments.find((s) => s.works && s.cells.includes(cellIndex(x, z)));
+  }
+
+  underDevelopment(x: number, z: number) {
+    const w = this.estateAt(x, z)?.works;
+    return !!w && w.phase !== "complete";
+  }
+
   // ---------- roads ----------
 
   private setRoad(x: number, z: number, on: boolean) {
@@ -180,17 +211,19 @@ export class BuildCity {
     }
   }
 
-  /** A road cell joined to three or four roads. */
+  /** Only the representative cell of a crossing is a signal site. */
   isJunction(x: number, z: number) {
     if (!this.cell(x, z)?.road) return false;
-    let n = 0;
-    for (const [dx, dz] of DIRS) if (this.cell(x + dx, z + dz)?.road) n++;
-    return n >= 3;
+    return (this.roads.links.get(cellIndex(x, z))?.length ?? 0) >= 3;
   }
 
   /** Drop signals left on cells that are no longer junctions after roads changed. */
   private pruneSignals() {
-    for (const i of [...this.policies.signals.keys()]) if (!this.isJunction(i % GRID, (i / GRID) | 0)) this.policies.signals.delete(i);
+    for (const [i, mode] of [...this.policies.signals]) {
+      const node = this.roads.nodes[i];
+      this.policies.signals.delete(i);
+      if ((this.roads.links.get(node)?.length ?? 0) >= 3) this.policies.signals.set(node, mode);
+    }
   }
 
   /** Cells of a straight road from a to b along the longer axis. */
@@ -209,18 +242,24 @@ export class BuildCity {
   /** Lay a straight road if the budget allows. Returns the number of new road cells. */
   placeRoad(ax: number, az: number, bx: number, bz: number) {
     const line = BuildCity.straightLine(ax, az, bx, bz);
+    if (line.some(({ x, z }) => this.underDevelopment(x, z))) return 0;
     const cost = this.roadCost(line);
     if (cost > this.budget) return 0;
-    this.budget -= cost;
-    let n = 0;
-    for (const c of line)
-      if (!this.cells[cellIndex(c.x, c.z)].road) {
-        this.setRoad(c.x, c.z, true);
-        n++;
-      }
-    if (n) this.lotVersion++;
-    this.pruneSignals();
+    const n = line.filter(({ x, z }) => !this.cell(x, z)!.road).length;
+    if (n) this.applyRoad(line, [], cost);
     return n;
+  }
+
+  /** Commit the whole footprint together, after planning and any hearing. */
+  applyRoad(cells: { x: number; z: number }[], sections: Section[], cost: number) {
+    this.budget -= cost;
+    for (const c of cells) this.setRoad(c.x, c.z, true);
+    for (const s of sections) if (s.width > 1)
+      for (const i of sectionCells(s)) this.cells[i][s.axis] = s;
+    this.markChanged();
+    this.community.rebuilds = this.community.rebuilds.filter((p) =>
+      !cells.some(({x, z}) => x >= p.x && x <= p.x + 1 && z >= p.z && z <= p.z + 1));
+    this.pruneSignals();
   }
 
   isGate(x: number, z: number) {
@@ -291,7 +330,7 @@ export class BuildCity {
 
   canZone(x: number, z: number) {
     const c = this.cell(x, z);
-    return !!c && !c.water && !c.road && c.facility === null && this.accessRoad(x, z) !== null;
+    return !!c && !c.water && !c.road && c.facility === null && !this.estateAt(x, z) && this.accessRoad(x, z) !== null;
   }
 
   /** Paint a zone over a rectangle. Cells already holding another zone's lot are kept. */
@@ -311,30 +350,43 @@ export class BuildCity {
     return n;
   }
 
+  /** Erase a complete road cross-section, including both axes at a crossing. */
+  clearFootprint(ax: number, az: number, bx: number, bz: number) {
+    const indices = new Set<number>();
+    for (let z = Math.min(az, bz); z <= Math.max(az, bz); z++)
+      for (let x = Math.min(ax, bx); x <= Math.max(ax, bx); x++)
+        if (inGrid(x, z)) indices.add(cellIndex(x, z));
+    for (const i of indices)
+      for (const s of [this.cells[i].x, this.cells[i].z])
+        if (s) for (const j of sectionCells(s)) indices.add(j);
+    return [...indices].map((i) => ({ x: i % GRID, z: Math.floor(i / GRID) }));
+  }
+
   /** Remove roads, zones and buildings in a rectangle. The starting roads at the gates stay. */
   clearArea(ax: number, az: number, bx: number, bz: number) {
     let n = 0;
-    for (let z = Math.min(az, bz); z <= Math.max(az, bz); z++)
-      for (let x = Math.min(ax, bx); x <= Math.max(ax, bx); x++) {
-        const c = this.cell(x, z);
-        if (!c) continue;
-        if (c.lot !== null) {
-          this.removeLot(c.lot);
-          n++;
-        }
-        if (c.facility !== null) {
-          this.removeFacility(c.facility);
-          n++;
-        }
-        if (c.zone) {
-          c.zone = null;
-          n++;
-        }
-        if (c.road && !this.isGate(x, z)) {
-          this.setRoad(x, z, false);
-          n++;
-        }
+    for (const { x, z } of this.clearFootprint(ax, az, bx, bz)) {
+      if (this.underDevelopment(x, z)) continue;
+      const c = this.cells[cellIndex(x, z)];
+      delete c.x;
+      delete c.z;
+      if (c.lot !== null) {
+        this.removeLot(c.lot);
+        n++;
       }
+      if (c.facility !== null) {
+        this.removeFacility(c.facility);
+        n++;
+      }
+      if (c.zone) {
+        c.zone = null;
+        n++;
+      }
+      if (c.road && !this.isGate(x, z)) {
+        this.setRoad(x, z, false);
+        n++;
+      }
+    }
     if (n) this.lotVersion++;
     this.pruneSignals();
     return n;
@@ -355,6 +407,7 @@ export class BuildCity {
     for (const c of this.facilityCells({ x, z, size: t.size })) {
       const cell = this.cell(c.x, c.z);
       if (!cell) return { ok: false, reason: "지도 밖이에요" };
+      if (this.estateAt(c.x, c.z)) return { ok: false, reason: "아파트 단지 안이에요" };
       if (cell.water) return { ok: false, reason: "강 위에는 지을 수 없어요" };
       if (cell.road) return { ok: false, reason: "길 위에는 지을 수 없어요" };
       if (cell.lot !== null || cell.facility !== null) return { ok: false, reason: "이미 건물이 있어요" };
@@ -392,6 +445,8 @@ export class BuildCity {
     for (const c of this.facilityCells(f)) this.cells[cellIndex(c.x, c.z)].facility = null;
     this.facilities.delete(id);
     this.policies.classes.delete(id);
+    this.community.councils.delete(id);
+    this.community.activities = this.community.activities.filter((a) => a.council !== id);
     this.lotVersion++;
   }
 
@@ -456,6 +511,13 @@ export class BuildCity {
 
   /** Road a lot faces and reaches the street through (its first cell with access). */
   lotAccess(lot: Lot) {
+    if (lot.tower && lot.tower.gate >= 0) {
+      const { gate, dir } = lot.tower;
+      const [dx, dz] = DIRS[dir];
+      const x = gate % GRID + dx, z = Math.floor(gate / GRID) + dz;
+      if (this.cell(x, z)?.road && this.connectedRoads()[cellIndex(x, z)] && this.cells[gate]?.zone === "residential")
+        return { x, z, dir, connected: true };
+    }
     let best: ReturnType<BuildCity["accessRoad"]> = null;
     for (const c of this.lotCells(lot)) {
       const a = this.accessRoad(c.x, c.z);

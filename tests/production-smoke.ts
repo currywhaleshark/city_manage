@@ -17,11 +17,24 @@ const server = await preview({
 let browser;
 try {
   browser = await chromium.launch({ channel: "chrome", headless: true });
+  const errors: string[] = [];
+  const viewport = { width: 1280, height: 800 };
+  const build = await browser.newPage({ viewport });
+  build.on("pageerror", (error) => errors.push(error.message));
+  await build.goto("http://127.0.0.1:5176/?mode=build");
+  // Without the build stylesheet the UI mounts, but the map has zero height.
+  const canvas = build.locator("#build-view canvas");
+  await expect(canvas).toBeVisible({ timeout: 15000 });
+  expect(await canvas.boundingBox()).toMatchObject(viewport);
+  await build.locator('[data-tool="people"]').click();
+  await expect(build.locator(".b-panel")).toBeVisible();
+  await build.close();
+  expect(errors).toEqual([]);
+
   const page = await browser.newPage({
     viewport: { width: 1280, height: 720 },
     deviceScaleFactor: 1.5,
   });
-  const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -413,6 +426,7 @@ try {
   living.on("pageerror", (e) => errors.push(e.message));
   await living.goto("http://127.0.0.1:5176/");
   await expect(living.locator("#live-state")).toContainText("도시가");
+  await living.getByRole("button", { name: "안내 그만 보기" }).click();
   await expect(living.locator("#clock")).not.toHaveText("0:00");
   await living.locator("#pause").click();
   await expect(living.locator("#pause")).toHaveAttribute(
@@ -426,7 +440,7 @@ try {
   await living.locator("#policy-topic").selectOption("supply");
   await living.locator('[data-live-policy="handling"]').click();
   await living.locator("#apply-live-policy").click();
-  await expect(living.locator("#live-budget")).toHaveText("80");
+  await expect(living.locator("#live-budget")).toHaveText("280");
   await expect(living.locator("#clock")).toHaveText(livingTime!);
   await expect(living.locator("#applied-shared")).toContainText(
     "상점 하역 개선",
@@ -440,14 +454,17 @@ try {
     .click();
   await living.locator('[data-community-project="walking"]').click();
   await living.locator("#cancel-placement").click();
-  await expect(living.locator("#live-budget")).toHaveText("80");
+  await expect(living.locator("#live-budget")).toHaveText("280");
   await expect(living.locator("#clock")).toHaveText(livingTime!);
   await living.locator('[data-community-project="walking"]').click();
   await living.locator('[data-placement-target="school"]').click();
   for (let i = 0; i < 3; i++) await living.locator("#community-next").click();
-  await living.locator('[data-community-method="together"]').click();
+  await living.locator("#community-vote").click();
+  await living.locator("#community-count").click();
   await living.locator("#start-community").click();
-  await expect(living.locator("#live-budget")).toHaveText("75");
+  // The school vote selects relay (8). The next daily grant is at 06:00.
+  const remainingBudget = 280 - 8;
+  await expect(living.locator("#live-budget")).toHaveText(String(remainingBudget));
   await expect(living.locator("#clock")).toHaveText(livingTime!);
   await expect(
     living.locator('[data-policy-place="community-walking-school"]'),
@@ -456,6 +473,8 @@ try {
     () => JSON.parse(localStorage.getItem("mayor-living-city-v1")!).council[0],
   );
   expect(participation.heard).toEqual(["child", "driver", "worker"]);
+  expect(participation.vote.winner).toBe("relay");
+  expect(participation.method).toBe(participation.vote.winner);
   expect(participation.policyCount).toBe(1);
   await living.screenshot({ path: "output/playwright/live-production.png" });
   // Verify the built module worker and its persisted checkpoint, not only dev imports.
@@ -478,7 +497,7 @@ try {
     "도시가 살아가고 있어요",
     { timeout: 60000 },
   );
-  await expect(resuming.locator("#live-budget")).toHaveText("95");
+  await expect(resuming.locator("#live-budget")).toHaveText(String(remainingBudget));
   expect(restoreWorkers).toBe(1);
   await resuming.locator("#pause").click();
   await resuming.locator("#save-city").click();
@@ -488,18 +507,19 @@ try {
     "도시가 살아가고 있어요",
     { timeout: 60000 },
   );
-  await expect(resuming.locator("#live-budget")).toHaveText("95");
+  await expect(resuming.locator("#live-budget")).toHaveText(String(remainingBudget));
   expect(restoreWorkers).toBe(1);
   await resuming.close();
   expect(errors).toEqual([]);
   await mkdir("output", { recursive: true });
   const report = {
     productionBuild: true,
+    buildMode: { fullSizeMap: true, residentsPanel: true },
     livingCity: {
       defaultEntry: true,
       timePreserved: true,
       sharedPolicy: true,
-      budget: 75,
+      budget: remainingBudget,
       communityMeeting: true,
       participationOnMap: true,
       workerRestore: true,

@@ -14,12 +14,17 @@ import {
   decideVote,
   needsMeeting,
 } from "./community";
-import { BuildRenderer, ZONE_COLORS } from "./render";
+import { BuildRenderer, ZONE_COLORS, type MapMode } from "./render";
+import { VILLAGE_COLOURS, colourIndex, householdsIn } from "./neighbourhoods";
+import { awaitingMayor, reviewRedevelopment, siteImpact, siteName, updateRedevelopment, type Redevelopment } from "./redevelopment";
 import { clearLocal, loadLocal, saveLocal } from "./save";
 import { Traffic } from "./traffic";
+import { planEstate, startEstate } from "./estate";
 import { parkingSlowdown, updateServices } from "./services";
 import { PROBLEM_INFO, PROBLEM_ORDER, ProblemTracker, type ProblemKind } from "./problems";
 import { BuildUI, type PolicyAction, type Tool } from "./ui";
+import { lanesPerDirection, planRoad, buildRoad, type RoadPlan, type RoadDecision } from "./roads";
+import { reviewRoad } from "./road-hearing";
 import { PATROL_RADIUS, POLICY_TYPES, type PolicyId } from "./policies";
 import { changeTrucks, runOnce, setTax, setToggle, tapClasses, tapPatrol, tapSignal, type PolicyResult } from "./policy-actions";
 
@@ -42,7 +47,8 @@ class BuildGame {
   facility: FacilityKind = "park";
   /** Policy being placed on the map (signal, patrol, car park, classes), if any. */
   policy: PolicyId | null = null;
-  mapOn = false;
+  mapMode: MapMode = "normal";
+  private villageCell: number | null = null;
   selected: number | null = null;
   private startRoads: number;
   private pointers = new Map<number, { x: number; y: number }>();
@@ -62,11 +68,17 @@ class BuildGame {
       tool: (tool, zone, facility, policy) => this.setTool(tool, zone, facility, policy),
       policyAction: (id, action) => this.policyAction(id, action),
       openRebuild: (id) => this.openRebuild(id),
+      reviewSite: (site) => this.openSite(site),
+      planSite: (site) => this.openEstatePlan(site),
+      locateSite: (site) => {
+        this.villageCell = site.cells[0];
+        this.renderer.focusSite(site.cells, site.works?.layout.towers[0]?.dir);
+        this.refreshMap();
+      },
       decideRebuild: (id, choice) => {
         const r = decideRebuild(this.city, id, choice);
         this.ui.toast(r.msg);
         this.selectLot(null);
-        this.refreshDecisions();
         this.recompute();
       },
       answerActivity: (index, support) => {
@@ -80,9 +92,11 @@ class BuildGame {
         this.renderer.showServices(this.city);
         this.recompute();
       },
-      mapMode: (on) => {
-        this.mapOn = on;
-        this.renderer.setMapMode(on ? "satisfaction" : "normal", this.result.satisfaction);
+      mapMode: (mode) => {
+        this.mapMode = mode;
+        this.villageCell = null;
+        this.selectLot(null);
+        this.refreshMap();
       },
       pause: () => {
         this.paused = !this.paused;
@@ -99,18 +113,17 @@ class BuildGame {
       },
       reset: () => {
         clearLocal();
+        this.villageCell = null;
         this.city = new BuildCity();
         this.traffic = new Traffic();
         this.problems = new ProblemTracker();
         this.ui.setProblems([]);
-        this.refreshDecisions();
         this.selectLot(null);
         this.recompute();
       },
     });
     document.body.appendChild(this.ui.root);
     this.result = this.recompute();
-    this.refreshDecisions();
     this.setTool(null, "residential");
     this.bindInput(this.renderer.renderer.domElement);
     addEventListener("pagehide", () => saveLocal(this.city));
@@ -120,6 +133,8 @@ class BuildGame {
 
   /** Satisfaction and demand for the current state without advancing time. */
   private recompute(): HourResult {
+    for (const text of updateRedevelopment(this.city)) this.ui.toast(text);
+    this.refreshDecisions();
     const ctx = context(this.city, this.traffic.congestion);
     const sats = new Map(
       [...this.city.lots.values()].map((l) => [l.id, satisfaction(this.city, ctx, l.zone, l)] as const),
@@ -158,9 +173,22 @@ class BuildGame {
       centres: facilities.filter((f) => f.kind === "community").length,
       strengths: this.city.community.activities.map((a) => activityStrength(this.city, a)),
     });
-    if (this.mapOn) this.renderer.setMapMode("satisfaction", this.result.satisfaction);
+    this.refreshMap();
     this.refreshGoal(t.households, t.jobs);
     if (this.selected !== null) this.selectLot(this.selected);
+  }
+
+  private refreshMap() {
+    const map = this.city.neighbourhoods;
+    const site = this.mapMode === "neighbourhoods" && this.villageCell !== null
+      ? this.city.community.redevelopments.find((s) => s.cells.includes(this.villageCell!)) : undefined;
+    this.renderer.setMapMode(this.mapMode, this.result.satisfaction, site?.cells);
+    if (this.mapMode !== "neighbourhoods") return;
+    const area = this.villageCell === null ? undefined : map.byCell.get(this.villageCell);
+    this.ui.showNeighbourhood(map.areas.length, area && {
+      id: area.id, colour: VILLAGE_COLOURS[colourIndex(area)], blocks: area.blocks.length,
+      cells: area.cells.length, households: householdsIn(this.city, area), site,
+    });
   }
 
   private refreshGoal(households: number, jobs: number) {
@@ -174,6 +202,8 @@ class BuildGame {
     else if (jobs === 0) html = "4. 💼 주민이 일할 곳이 필요해요. <b>상업</b>이나 <b>공업</b> 구역을 칠해 보세요";
     else if (this.unseenProblem()) html = `⚠️ 새 문제: <b>${PROBLEM_INFO[this.unseenProblem()!].title}</b> · 지도 위 ${PROBLEM_INFO[this.unseenProblem()!].emoji} 표시를 눌러 보세요`;
     else if (city.community.vote) html = "🗳️ 주민참여예산 투표 결과가 나왔어요 · 🗣️ <b>주민</b> 카드에서 정해 주세요";
+    else if (city.community.redevelopments.some(awaitingMayor)) html = "🏘️ 재개발조합이 승인을 요청했어요 · <b>주민</b> 카드에서 신청을 확인하세요";
+    else if (city.community.redevelopments.some((s) => s.approval && !s.works)) html = "🏘️ 재개발 승인 완료 · <b>주민</b> 카드에서 단지 배치도와 이주 계획을 확인하세요";
     else if (city.community.rebuilds.length) html = "🏗️ 재건축 제안이 왔어요 · 지도 위 🏗️ 표시를 눌러 이웃의 이야기를 들어 보세요";
     else if (this.topComplaint()) html = `😐 주민 불만이 있어요: <b>${this.topComplaint()}</b> · 집을 눌러 이유를 보고 🏫 시설로 해결해 보세요`;
     else if (people < 200) html = `🎯 목표: 인구 <b>200명</b> 만들기 · 지금 ${people}명`;
@@ -206,6 +236,7 @@ class BuildGame {
 
   private refreshClock() {
     this.ui.setClock(this.city.hours + this.frac, this.paused, SPEEDS[this.speedIndex]);
+    this.ui.setFootTraffic(this.traffic.pedestrians.walkers);
   }
 
   private setTool(tool: Tool, zone: Zone, facility: FacilityKind = this.facility, policy: PolicyId | null = null) {
@@ -243,6 +274,12 @@ class BuildGame {
   }
 
   private showEmptyZone(x: number, z: number, zone: Zone) {
+    const site = this.city.estateAt(x, z);
+    if (site?.works) {
+      const w = site.works;
+      const name = w.phase !== "complete" ? "단지 공사 구역" : w.layout.playground === cellIndex(x, z) ? "단지 놀이터" : "단지 안길과 녹지";
+      return this.ui.showText(name, `${siteName(site)} · 아파트 ${w.layout.towers.length}개 동 · 총 ${w.layout.capacity}가구`);
+    }
     const name = ZONE_NAMES[zone].name;
     const access = this.city.accessRoad(x, z, 1);
     if (!this.city.frontsRoad(x, z))
@@ -307,15 +344,19 @@ class BuildGame {
       this.pointers.delete(e.pointerId);
       if (this.drag && this.drag.id === e.pointerId) {
         this.applyDrag();
-        this.cancelDrag();
+        this.cancelDrag(this.reviewingPlan);
       } else if (this.tap && this.tap.id === e.pointerId && !this.placing) {
         const quick = performance.now() - this.tap.t < 500;
         const still = Math.hypot(e.clientX - this.tap.x, e.clientY - this.tap.y) < 10;
         if (quick && still) {
-          const cell = this.renderer.pick(e.clientX, e.clientY);
+          const cell = this.renderer.pick(e.clientX, e.clientY, this.city);
           const here = cell ? this.city.cell(cell.x, cell.z) : undefined;
+          if (this.mapMode === "neighbourhoods") {
+            this.villageCell = cell ? cellIndex(cell.x, cell.z) : null;
+            this.refreshMap();
+          }
           this.selectLot(here?.lot ?? null);
-          if (cell && here?.zone && here.lot === null) this.showEmptyZone(cell.x, cell.z, here.zone);
+          if (cell && here?.zone && here.lot === null && this.mapMode !== "neighbourhoods") this.showEmptyZone(cell.x, cell.z, here.zone);
           if (here?.facility != null) this.showFacility(here.facility);
         }
       }
@@ -347,7 +388,8 @@ class BuildGame {
 
   private dragCells() {
     const d = this.drag!;
-    if (this.tool === "road") return BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z);
+    if (this.tool === "clear") return this.city.clearFootprint(d.start.x, d.start.z, d.end.x, d.end.z);
+    if (this.tool === "road") return [];
     if (this.placesFacility()) return this.city.facilityCells({ x: d.end.x, z: d.end.z, size: FACILITY_TYPES[this.placedKind()].size });
     if (this.tool === "policy") return [d.end];
     const cells: { x: number; z: number }[] = [];
@@ -361,11 +403,11 @@ class BuildGame {
     const cells = this.dragCells();
     let label = "";
     if (this.tool === "road") {
-      const fresh = cells.filter((c) => !this.city.cell(c.x, c.z)!.road).length;
-      const cost = this.city.roadCost(cells);
-      const ok = cost <= this.city.budget;
-      this.renderer.setPreview(cells.map((c) => ({ ...c, ok })), 0x9aa3ab);
-      label = `🛣️ 길 ${fresh}칸 · 💰${cost}${ok ? "" : " (예산 부족)"}`;
+      const plan = this.roadPlan();
+      this.previewRoad(plan);
+      label = plan.error || `왕복 ${lanesPerDirection(plan.request.width) * 2}차로 · 추가 ${plan.fresh}칸 · 💰${plan.cost}` +
+        (plan.demolition ? ` · 철거 ${plan.demolition}곳 · 이주 ${plan.households}가구` : "") +
+        (plan.cost > this.city.budget ? " (예산 부족)" : "");
     } else if (this.placesFacility()) {
       const kind = this.placedKind();
       const t = FACILITY_TYPES[kind];
@@ -377,7 +419,7 @@ class BuildGame {
       const t = POLICY_TYPES[this.policy];
       const { x, z } = this.drag.end;
       const ok =
-        this.policy === "signal" ? this.city.isJunction(x, z) : this.policy === "patrol" ? !!this.city.cell(x, z)?.road : this.city.facilities.get(this.city.cell(x, z)?.facility ?? -1)?.kind === "school";
+        this.policy === "signal" ? (this.city.roads.links.get(this.city.roads.nodes[cellIndex(x, z)])?.length ?? 0) >= 3 : this.policy === "patrol" ? !!this.city.cell(x, z)?.road : this.city.facilities.get(this.city.cell(x, z)?.facility ?? -1)?.kind === "school";
       this.renderer.setPreview([{ x, z, ok }], 0xffcf4a);
       label = `${t.emoji} ${t.name}`;
     } else if (this.tool === "zone") {
@@ -391,8 +433,9 @@ class BuildGame {
     const tip = this.ui.tip;
     tip.hidden = false;
     tip.textContent = label;
-    tip.style.left = `${px}px`;
-    tip.style.top = `${py - 56}px`; // above the finger
+    const edge = tip.offsetWidth / 2 + 8;
+    tip.style.left = `${Math.max(edge, Math.min(innerWidth - edge, px))}px`;
+    tip.style.top = `${Math.max(40, py - 56)}px`;
   }
 
   private applyDrag() {
@@ -414,20 +457,52 @@ class BuildGame {
       const r = this.policy === "signal" ? tapSignal(city, x, z) : this.policy === "patrol" ? tapPatrol(city, x, z) : tapClasses(city, x, z);
       this.afterPolicy(r);
     } else if (this.tool === "road") {
-      const cost = city.roadCost(BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z));
-      if (cost > city.budget) this.ui.toast(`예산이 부족해요 (💰${cost} 필요)`);
-      const n = city.placeRoad(d.start.x, d.start.z, d.end.x, d.end.z);
-      if (n) {
-        const conn = city.connectedRoads();
-        const loose = BuildCity.straightLine(d.start.x, d.start.z, d.end.x, d.end.z).some((c) => !conn[cellIndex(c.x, c.z)]);
-        if (loose) this.ui.toast("이 길은 아직 바깥 길과 이어지지 않았어요");
-      }
+      const plan = this.roadPlan();
+      if (plan.error) return this.ui.toast(plan.error);
+      if (plan.cost > city.budget) return this.ui.toast(`예산이 부족해요 (💰${plan.cost} 필요)`);
+      if (!plan.demolition) return this.finishRoad(plan, "direct");
+      this.reviewingPlan = true;
+      reviewRoad(city, this.ui, plan, (p) => this.previewRoad(p), (p, choice) => {
+        this.reviewingPlan = false;
+        this.renderer.setPreview([]);
+        if (choice) {
+          this.ui.roadSide = p.request.side;
+          this.ui.setTool("road");
+          this.finishRoad(p, choice);
+        }
+      });
+      return;
     } else if (this.tool === "zone") {
       const n = city.paintZone(d.start.x, d.start.z, d.end.x, d.end.z, this.zone);
       if (!n) this.ui.toast("길에서 2칸 안쪽 빈 땅에만 칠할 수 있어요");
     } else if (this.tool === "clear") {
+      if (city.clearFootprint(d.start.x, d.start.z, d.end.x, d.end.z).some(({ x, z }) => city.underDevelopment(x, z)))
+        return this.ui.toast("단지 공사가 끝난 뒤에 지워 주세요.");
       city.clearArea(d.start.x, d.start.z, d.end.x, d.end.z);
     }
+    this.recompute();
+  }
+
+  private reviewingPlan = false;
+
+  private roadPlan() {
+    const { start, end } = this.drag!;
+    return planRoad(this.city, { ax: start.x, az: start.z, bx: end.x, bz: end.z,
+      width: this.ui.roadWidth, side: this.ui.roadSide });
+  }
+
+  private previewRoad(plan: RoadPlan) {
+    const ok = !plan.error && plan.cost <= this.city.budget;
+    this.renderer.setPreview(plan.cells.map(({ x, z, occupied }) => ({ x, z, ok: ok && !occupied })), 0x81cfe9);
+  }
+
+  private finishRoad(plan: RoadPlan, choice: RoadDecision) {
+    const error = buildRoad(this.city, plan, choice);
+    if (error) return this.ui.toast(error);
+    const conn = this.city.connectedRoads();
+    const loose = plan.cells.some(({ x, z }) => !conn[cellIndex(x, z)]);
+    this.ui.toast(loose ? "이 길은 아직 바깥 길과 이어지지 않았어요" : `왕복 ${lanesPerDirection(plan.request.width) * 2}차로 완공`);
+    this.renderer.showServices(this.city);
     this.recompute();
   }
 
@@ -462,11 +537,46 @@ class BuildGame {
     this.renderer.select(this.city, null, { x: p.x, z: p.z });
   }
 
+  private openEstatePlan(site: Redevelopment) {
+    this.reviewingPlan = true;
+    this.ui.openEstatePlan(site, planEstate(this.city, site), this.city.budget, (go) => {
+      this.reviewingPlan = false;
+      if (!go) return;
+      const result = startEstate(this.city, site);
+      if (result.ok) {
+        this.ui.setTool(null);
+        this.renderer.focusSite(site.cells, site.works!.layout.towers[0].dir);
+        this.recompute();
+        saveLocal(this.city);
+      }
+      this.ui.toast(result.msg);
+    });
+  }
+
+  private openSite(site: Redevelopment) {
+    if (!awaitingMayor(site) || !this.city.community.redevelopments.includes(site)) return;
+    this.reviewingPlan = true;
+    this.selectLot(null);
+    this.ui.openSiteReview(site, siteImpact(this.city, site), this.city.budget, (action) => {
+      if (action !== null) {
+        const result = reviewRedevelopment(this.city, site, action);
+        this.recompute();
+        if (result.ok) saveLocal(this.city);
+        if (result.ok && action === "hear") return this.openSite(site);
+        this.ui.toast(result.msg);
+      }
+      this.reviewingPlan = false;
+    });
+  }
+
   /** Pins over rebuild proposals waiting for an answer. */
   private refreshDecisions() {
-    this.ui.setDecisionPins(
-      this.city.community.rebuilds.map((p) => ({ key: `r${p.id}`, emoji: "🏗️", label: "재건축 제안", onClick: () => this.openRebuild(p.id) })),
-    );
+    const c = this.city.community;
+    this.ui.setDecisionPins([
+      ...c.rebuilds.map((p) => ({ key: `r${p.id}`, emoji: "🏗️", label: "재건축 제안", onClick: () => this.openRebuild(p.id) })),
+      ...c.redevelopments.filter(awaitingMayor).map((s) => ({ key: `s${s.cells[0]}`, emoji: "🏘️",
+        label: `${siteName(s)} 재개발 신청 검토`, onClick: () => this.openSite(s) })),
+    ]);
   }
 
   /** Buttons on city-wide policy cards. */
@@ -509,9 +619,9 @@ class BuildGame {
     this.renderer.setPolicyRings(rings);
   }
 
-  private cancelDrag() {
+  private cancelDrag(keepPreview = false) {
     this.drag = null;
-    this.renderer.setPreview([]);
+    if (!keepPreview) this.renderer.setPreview([]);
     this.ui.tip.hidden = true;
   }
 
@@ -547,10 +657,16 @@ class BuildGame {
   private placePins() {
     const rect = this.renderer.renderer.domElement.getBoundingClientRect();
     const spots = new Map<string, { x: number; y: number; visible: boolean }>();
-    for (const p of this.city.community.rebuilds) {
-      const c = cellCentre(p.x + 0.5, p.z + 0.5);
+    const place = (key: string, x: number, z: number) => {
+      const c = cellCentre(x, z);
       const v = this.pinVec.set(c.x, 20, c.z).project(this.renderer.camera);
-      spots.set(`r${p.id}`, { x: rect.left + (v.x * 0.5 + 0.5) * rect.width, y: rect.top + (-v.y * 0.5 + 0.5) * rect.height, visible: v.z < 1 && Math.abs(v.x) < 1.05 && Math.abs(v.y) < 1.05 });
+      spots.set(key, { x: rect.left + (v.x * 0.5 + 0.5) * rect.width, y: rect.top + (-v.y * 0.5 + 0.5) * rect.height, visible: v.z < 1 && Math.abs(v.x) < 1.05 && Math.abs(v.y) < 1.05 });
+    };
+    for (const p of this.city.community.rebuilds) place(`r${p.id}`, p.x + 0.5, p.z + 0.5);
+    for (const s of this.city.community.redevelopments) {
+      if (!awaitingMayor(s)) continue;
+      const i = s.cells[Math.floor(s.cells.length / 2)];
+      place(`s${s.cells[0]}`, i % GRID, Math.floor(i / GRID));
     }
     this.ui.placeDecisionPins(spots);
     const out = new Map<ProblemKind, { x: number; y: number; visible: boolean }>();
@@ -584,7 +700,7 @@ class BuildGame {
     const dt = Math.min(0.1, (now - this.last) / 1000);
     this.last = now;
     const speed = SPEEDS[this.speedIndex];
-    if (!this.paused) {
+    if (!this.paused && !this.reviewingPlan) {
       const hourOfDay = this.city.hours % 24;
       const night = hourOfDay >= 22 || hourOfDay < 6;
       this.frac += (dt * speed * (night ? 3 : 1)) / SECONDS_PER_HOUR;

@@ -6,8 +6,14 @@ import { createBuilding, createBuildingMaterial, createConstruction, createFacil
 import { FACILITY_TYPES, type FacilityKind } from "./facilities";
 import type { Satisfaction } from "./growth";
 import { ShapeBuilder } from "./buildings/shapes";
+import { estateGround, estateTower } from "./buildings/estate";
 import { BuildCity, CELL, DIRS, GRID, RIVER, cellCentre, cellIndex, worldToCell, type Lot } from "./city";
 import type { Traffic } from "./traffic";
+import { KERB_WIDTH, lanesPerDirection, lanePitch, STOP_BAR, ZEBRA_INSET, type Approach, type Taper } from "./roads";
+import { FootView } from "./foot-view";
+import { VILLAGE_COLOURS, colourIndex } from "./neighbourhoods";
+
+export type MapMode = "normal" | "satisfaction" | "neighbourhoods";
 
 export const ZONE_COLORS: Record<Zone, number> = {
   residential: 0x6fbf73,
@@ -20,6 +26,7 @@ const ROAD = 0x4b5157;
 const BRIDGE = 0x8f98a0;
 const KERB = 0xd3cec4;
 const PAINT = 0xf2f2ee;
+const MEDIAN = 0xffc249;
 
 /** Facing (rotation about y) that turns a building's +Z front toward a road direction. */
 const FACING = [Math.PI, Math.PI / 2, 0, -Math.PI / 2];
@@ -38,13 +45,17 @@ export class BuildRenderer {
   private grid: THREE.LineSegments;
   private preview: THREE.InstancedMesh;
   private selection = new THREE.Group();
+  private grounds = new Map<number, { mesh: THREE.Mesh; key: string }>();
   private buildings = new Map<number, { mesh: THREE.Mesh; key: string }>();
   private facilityMeshes = new Map<number, { mesh: THREE.Mesh; key: string }>();
   private vacantMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, color: 0x8c8c8c });
   /** Satisfaction map: buildings drawn in one colour per band. */
   private bandMaterials = [0xd9533f, 0xec9a3c, 0xf2d24a, 0x6fbf73].map((c) => new THREE.MeshLambertMaterial({ color: c }));
   private neutralMaterial = new THREE.MeshLambertMaterial({ color: 0xe8e6e0 });
-  private mapMode: "normal" | "satisfaction" = "normal";
+  private mapMode: MapMode = "normal";
+  private selectedSite?: number[];
+  private currentCity?: BuildCity;
+  private villageMaterials = VILLAGE_COLOURS.map((color) => new THREE.MeshLambertMaterial({ color }));
   private sats = new Map<number, Satisfaction>();
   private rings = new THREE.Group();
   private riverMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshLambertMaterial>;
@@ -55,8 +66,10 @@ export class BuildRenderer {
   private policyRings = new THREE.Group();
   /** Signal poles, their lamps (coloured by the light they show) and patrol cars. */
   private signalPoles!: THREE.InstancedMesh;
+  private footView = new FootView();
   private signalLamps!: THREE.InstancedMesh;
-  private lampAxis: { cell: number; axis: "x" | "z" }[] = [];
+  private signalArrows!: THREE.InstancedMesh;
+  private lampAxis: { cell: number; axis: "x" | "z"; arrow: number }[] = [];
   private patrolCars!: THREE.InstancedMesh;
   private carMeshes: THREE.InstancedMesh[] = [];
   private roadVersion = -1;
@@ -117,10 +130,11 @@ export class BuildRenderer {
     this.bags.castShadow = true;
     this.scene.add(this.bags);
 
-    for (const m of [this.roads, this.trees]) {
-      m.castShadow = m.receiveShadow = true;
-      this.scene.add(m);
-    }
+    // The thin asphalt and paint share one mesh. Casting its own shadow
+    // produces dark bands across the lanes as the sun moves.
+    this.roads.receiveShadow = true;
+    this.trees.castShadow = this.trees.receiveShadow = true;
+    this.scene.add(this.roads, this.trees);
     this.zones = new THREE.Mesh(
       new THREE.BufferGeometry(),
       new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.5, depthWrite: false }),
@@ -141,7 +155,7 @@ export class BuildRenderer {
 
     this.preview = new THREE.InstancedMesh(
       new THREE.PlaneGeometry(CELL - 0.4, CELL - 0.4).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.55, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.55, depthWrite: false, depthTest: false }),
       400,
     );
     this.preview.count = 0;
@@ -158,6 +172,7 @@ export class BuildRenderer {
     this.scene.add(this.preview, this.selection, this.rings, this.marks, this.policyRings);
 
     this.setupCars();
+    this.scene.add(this.footView);
     addEventListener("resize", () => this.resize(container));
   }
 
@@ -177,10 +192,16 @@ export class BuildRenderer {
   }
 
   /** Grid cell under a screen point, or null outside the map. */
-  pick(clientX: number, clientY: number) {
+  pick(clientX: number, clientY: number, buildingsIn?: BuildCity) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
+    // When inspecting a tower, use its footprint instead of the ground behind it.
+    if (buildingsIn) {
+      const [hit] = this.raycaster.intersectObjects([...this.buildings.values()].map((b) => b.mesh), false);
+      const lot = hit && buildingsIn.lots.get(hit.object.userData.lot);
+      if (lot) return { x: lot.x, z: lot.z };
+    }
     const hit = new THREE.Vector3();
     if (!this.raycaster.ray.intersectPlane(this.groundPlane, hit)) return null;
     const c = worldToCell(hit.x, hit.z);
@@ -225,16 +246,167 @@ export class BuildRenderer {
 
   /** Bring meshes in line with the city after it changed. */
   sync(city: BuildCity) {
+    if (this.currentCity !== city) {
+      this.currentCity = city;
+      this.roadVersion = this.lotVersion = -1;
+    }
     if (city.roadVersion !== this.roadVersion) {
       this.roadVersion = city.roadVersion;
       this.rebuildRoads(city);
     }
     if (city.lotVersion !== this.lotVersion) {
       this.lotVersion = city.lotVersion;
+      this.syncGrounds(city);
       this.rebuildZones(city);
       this.rebuildTrees(city);
     }
     this.syncBuildings(city);
+  }
+
+  private syncGrounds(city: BuildCity) {
+    const keep = new Set<number>();
+    for (const site of city.community.redevelopments) {
+      const w = site.works;
+      if (!w || w.phase === "moving" || this.mapMode === "neighbourhoods") continue;
+      const id = site.cells[0];
+      keep.add(id);
+      const key = [w.phase, site.cells.join(","), JSON.stringify(w.layout)].join("/");
+      const old = this.grounds.get(id);
+      if (old?.key === key) continue;
+      const mesh = old?.mesh ?? new THREE.Mesh(undefined, this.buildingMaterial);
+      mesh.geometry.dispose();
+      mesh.geometry = estateGround(site);
+      mesh.castShadow = mesh.receiveShadow = true;
+      if (!old) this.scene.add(mesh);
+      this.grounds.set(id, { mesh, key });
+    }
+    for (const [id, { mesh }] of this.grounds) if (!keep.has(id)) {
+      this.scene.remove(mesh);
+      mesh.geometry.dispose();
+      this.grounds.delete(id);
+    }
+  }
+
+  /** Paint one cross-section across the whole street, independent of tile seams. */
+  private drawRoadSection(s: ShapeBuilder, horizontal: boolean, along: number, profile: Taper, bridge: boolean, tapered: boolean) {
+    const surface = bridge ? 0.66 : 0.06;
+    const sample = (t: number) => {
+      const { mid, width, lanes } = profile(t);
+      return { centre: (mid + 0.5) * CELL - HALF, half: width * CELL / 2, pitch: lanePitch(width, lanes), lanes };
+    };
+    type Point = ReturnType<typeof sample>;
+    const strip = (from: number, to: number, bounds: (p: Point) => [number, number],
+      y: number, height: number, colour: number) =>
+      s.strip(horizontal, along + (from - 0.5) * CELL, along + (to - 0.5) * CELL,
+        bounds(sample(from)), bounds(sample(to)), y, height, colour);
+    const line = (a: number, b: number, offset: (p: Point) => number, width: number, colour: number) =>
+      strip(a, b, (p) => {
+        const d = p.centre + offset(p);
+        return [d - width / 2, d + width / 2];
+      }, surface, 0.025, colour);
+    const steps = tapered ? 4 : 1;
+    for (let k = 0; k < steps; k++) {
+      const a = k / steps, b = (k + 1) / steps;
+      if (tapered) strip(a, b, (p) => [p.centre - p.half, p.centre + p.half], surface - 0.06, 0.06, bridge ? BRIDGE : ROAD);
+      for (const sign of [-1, 1]) {
+        if (tapered) strip(a, b, (p) => {
+          const edge = p.centre + sign * (p.half - KERB_WIDTH / 2);
+          return [edge - KERB_WIDTH / 2, edge + KERB_WIDTH / 2];
+        }, surface, bridge ? 1 : 0.16, bridge ? 0xb8bfc4 : KERB);
+        line(a, b, (p) => sign * (p.half - KERB_WIDTH - 0.13), 0.15, PAINT);
+        // The double yellow line meets the single line on a two-lane street.
+        line(a, b, (p) => sign * 0.18 * Math.min(1, p.lanes - 1), 0.19, MEDIAN);
+      }
+    }
+    for (const t of [0.25, 0.75]) {
+      const a = t - 0.14, b = t + 0.14;
+      const usable = Math.min(sample(a).lanes, sample(b).lanes);
+      for (let lane = 1; lane + 0.75 <= usable; lane++)
+        for (const sign of [-1, 1])
+          line(a, b, (p) => sign * lane * p.pitch, 0.2, PAINT);
+    }
+    if (!tapered) return;
+    // Only approaching traffic sees merge arrows. Stagger them as lanes end.
+    const forward = sample(0).lanes > sample(1).lanes ? 1 : -1;
+    const side = horizontal ? forward : -forward;
+    const at = (t: number) => sample(forward > 0 ? t : 1 - t);
+    for (let lane = 1; lane < 4; lane++) {
+      if (at(0).lanes < lane + 0.95 || at(1).lanes >= lane + 0.95 || at(0.5).lanes < lane + 0.55) continue;
+      const mark = (t: number, inward: number, radius: number): [number, number] => {
+        const p = at(t);
+        const offset = Math.min(lane + 0.5, p.lanes - 0.36) * p.pitch - inward;
+        const d = p.centre + side * offset;
+        return [d - radius, d + radius];
+      };
+      const arrow = (a: number, b: number, start: [number, number], end: [number, number]) => {
+        const x = along + forward * (a - 0.5) * CELL, y = along + forward * (b - 0.5) * CELL;
+        s.strip(horizontal, Math.min(x, y), Math.max(x, y), forward > 0 ? start : end,
+          forward > 0 ? end : start, surface, 0.03, PAINT);
+      };
+      arrow(0.12, 0.45, mark(0.12, -0.3, 0.22), mark(0.45, 0.05, 0.22));
+      arrow(0.45, 0.62, mark(0.45, 0.05, 0.22), mark(0.62, 0.5, 0.22));
+      arrow(0.62, 0.87, mark(0.62, 0.5, 0.85), mark(0.87, 1.25, 0.02));
+    }
+  }
+
+  private drawApproach(s: ShapeBuilder, arm: Approach, y: number, arrows: boolean) {
+    const { x, z, dx, dz, width, movements } = arm;
+    const half = width * CELL / 2 - KERB_WIDTH;
+    // Local coordinates: d upstream from the junction, w to the driver's right.
+    const box = (d: number, w: number, length: number, breadth: number) =>
+      s.box(dx ? length : breadth, 0.03, dx ? breadth : length, x + dx * d + dz * w, y, z + dz * d - dx * w, PAINT);
+    const bars = Math.round((half * 2 - 0.6) / 0.95);
+    const spacing = (half * 2 - 0.6) / bars;
+    for (let i = 0; i < bars; i++) box(-ZEBRA_INSET, (i + 0.5 - bars / 2) * spacing, 1.44, spacing * 0.55);
+    box(STOP_BAR, half / 2 + 0.05, 0.4, half - 0.45);
+    if (!arrows || width === 1) return;
+    // A flat triangular arrowhead, oriented along or across the incoming lane.
+    const head = (cx: number, cz: number, vx: number, vz: number, length: number, radius: number) => {
+      const a = vx ? cx : cz, b = a + (vx || vz) * length, mid = vx ? cz : cx;
+      const base: [number, number] = [mid - radius, mid + radius], tip: [number, number] = [mid - 0.01, mid + 0.01];
+      s.strip(!!vx, Math.min(a, b), Math.max(a, b), a < b ? base : tip, a < b ? tip : base, y, 0.03, PAINT);
+    };
+    const pitch = lanePitch(width);
+    movements.forEach((moves, i) => {
+      const w = (i + 0.5) * pitch;
+      const straight = moves.includes(0);
+      const turn = moves.find((m) => m !== 0);
+      const centre = w - (turn ?? 0) * (straight ? 0.25 : 0.52);
+      box(5.4, centre, 3.6, 0.38);
+      if (straight) head(x + dx * 3.6 + dz * centre, z + dz * 3.6 - dx * centre, -dx, -dz, 1.65, 0.72);
+      if (turn) {
+        const d = straight ? 4.85 : 3.65;
+        box(d, centre + turn * 0.31, 0.4, 0.98);
+        const side = centre + turn * 0.76;
+        head(x + dx * d + dz * side, z + dz * d - dx * side, dz * turn, -dx * turn, 1.04, 0.83);
+      }
+    });
+  }
+
+  private drawJunction(s: ShapeBuilder, city: BuildCity, arms: Map<number, Approach>, y: number) {
+    for (const [from, arm] of arms) {
+      const neighbour = city.roads.centres.get(from)!;
+      const width = arm.dx ? neighbour.xWidth : neighbour.zWidth;
+      const arrows = !city.roads.junctions.has(from) && !city.roads.tapers.has(from) && width === arm.width;
+      this.drawApproach(s, arm, y, arrows);
+      if (!arm.dx || y > 0.1) continue;
+      // Round the kerbs only where two adjoining sidewalks actually meet.
+      for (const other of arms.values()) {
+        if (!other.dz || Math.abs(arm.z + other.dz * arm.width * CELL / 2 - other.z) > 0.01 ||
+            Math.abs(other.x + arm.dx * other.width * CELL / 2 - arm.x) > 0.01) continue;
+        const r = KERB_WIDTH;
+        const bounds = (t: number): [number, number] => {
+          const edge = other.z - other.dz * r * Math.sqrt(1 - t * t);
+          return [Math.min(edge, other.z), Math.max(edge, other.z)];
+        };
+        for (let i = 0; i < 5; i++) {
+          const a = i / 5, b = (i + 1) / 5;
+          const xa = arm.x - arm.dx * a * r, xb = arm.x - arm.dx * b * r;
+          s.strip(true, Math.min(xa, xb), Math.max(xa, xb), bounds(xa < xb ? a : b),
+            bounds(xa < xb ? b : a), y, 0.16, KERB);
+        }
+      }
+    }
   }
 
   private rebuildRoads(city: BuildCity) {
@@ -244,6 +416,13 @@ export class BuildRenderer {
         const c = city.cells[cellIndex(x, z)];
         if (!c.road) continue;
         const p = cellCentre(x, z);
+        const id = cellIndex(x, z);
+        const taper = city.roads.tapers.get(city.roads.nodes[id]);
+        if (taper) {
+          const band = (c.x ?? c.z)!;
+          if (id === band.first) this.drawRoadSection(s, !!c.x, c.x ? p.x : p.z, taper, c.water, true);
+          continue;
+        }
         const links = DIRS.map(([dx, dz]) => !!city.cell(x + dx, z + dz)?.road);
         // a gate road continues off the edge of the map
         const edge = DIRS.map(([dx, dz]) => !city.cell(x + dx, z + dz));
@@ -253,28 +432,33 @@ export class BuildRenderer {
         DIRS.forEach(([dx, dz], i) => {
           if (open[i]) return;
           // kerb (or bridge rail) on the sides without a road
-          const ex = p.x + (dx * (CELL - 1.2)) / 2, ez = p.z + (dz * (CELL - 1.2)) / 2;
-          if (dx) s.box(1.2, c.water ? 1.0 : 0.16, CELL, ex, y, ez, c.water ? 0xb8bfc4 : KERB);
-          else s.box(CELL, c.water ? 1.0 : 0.16, 1.2, ex, y, ez, c.water ? 0xb8bfc4 : KERB);
+          const ex = p.x + (dx * (CELL - KERB_WIDTH)) / 2, ez = p.z + (dz * (CELL - KERB_WIDTH)) / 2;
+          if (dx) s.box(KERB_WIDTH, c.water ? 1.0 : 0.16, CELL, ex, y, ez, c.water ? 0xb8bfc4 : KERB);
+          else s.box(CELL, c.water ? 1.0 : 0.16, KERB_WIDTH, ex, y, ez, c.water ? 0xb8bfc4 : KERB);
         });
-        const count = open.filter(Boolean).length;
-        if (count >= 3) {
-          // crossing: zebra stripes on each connected side
-          DIRS.forEach(([dx, dz], i) => {
-            if (!open[i]) return;
-            for (let k = -2; k <= 2; k++) {
-              const along = k * 1.1, out = 3.1;
-              if (dx) s.box(1.0, 0.02, 0.6, p.x + dx * out, y, p.z + along, PAINT);
-              else s.box(0.6, 0.02, 1.0, p.x + along, y, p.z + dz * out, PAINT);
-            }
-          });
+        const band = c.x ?? c.z;
+        const node = city.roads.nodes[id];
+        const junction = city.roads.junctions.get(node);
+        if (junction) {
+          if (id === node) this.drawJunction(s, city, junction, y);
+        } else if (band) {
+          if (id === band.first && !(c.x && c.z)) {
+            const { width } = band, horizontal = band.axis === "x";
+            const mid = (horizontal ? z : x) + (width - 1) / 2;
+            this.drawRoadSection(s, horizontal, horizontal ? p.x : p.z,
+              () => ({ mid, width, lanes: lanesPerDirection(width) }), c.water, false);
+          }
         } else {
-          // centre dashes toward each connected side
+          // Opposing directions on local streets are separated by a yellow line.
           DIRS.forEach(([dx, dz], i) => {
             if (!open[i]) return;
-            for (const d of [1.0, 2.9]) {
-              if (dx) s.box(1.1, 0.02, 0.22, p.x + dx * d, y, p.z, PAINT);
-              else s.box(0.22, 0.02, 1.1, p.x, y, p.z + dz * d, PAINT);
+            s.box(dx ? CELL / 2 : 0.26, 0.025, dz ? CELL / 2 : 0.26,
+              p.x + dx * CELL / 4, y, p.z + dz * CELL / 4, MEDIAN);
+            for (const sign of [-1, 1]) {
+              const edgeOffset = sign * (CELL / 2 - KERB_WIDTH - 0.13);
+              if (open[dx ? (sign > 0 ? 2 : 0) : (sign > 0 ? 1 : 3)]) continue;
+              s.box(dx ? CELL / 2 : 0.15, 0.025, dz ? CELL / 2 : 0.15,
+                p.x + dx * CELL / 4 + (dz ? edgeOffset : 0), y, p.z + dz * CELL / 4 + (dx ? edgeOffset : 0), PAINT);
             }
           });
         }
@@ -283,7 +467,11 @@ export class BuildRenderer {
     // outside roads continue beyond the map edge
     for (const g of [{ x: 0, z: 20, d: -1 }, { x: GRID - 1, z: 20, d: 1 }]) {
       const p = cellCentre(g.x, g.z);
-      s.box(CELL * 8, 0.06, CELL, p.x + g.d * CELL * 4.5, -0.25, p.z, ROAD);
+      const x = p.x + g.d * CELL * 4.5;
+      s.box(CELL * 8, 0.06, CELL, x, -0.25, p.z, ROAD);
+      s.box(CELL * 8, 0.025, 0.26, x, -0.19, p.z, MEDIAN);
+      for (const sign of [-1, 1])
+        s.box(CELL * 8, 0.025, 0.15, x, -0.19, p.z + sign * (CELL / 2 - KERB_WIDTH - 0.13), PAINT);
     }
     const geometry = s.build();
     this.roads.geometry.dispose();
@@ -293,10 +481,29 @@ export class BuildRenderer {
   private rebuildZones(city: BuildCity) {
     const s = new ShapeBuilder();
     let any = false;
+    const villages = this.mapMode === "neighbourhoods";
+    const site = new Set(this.selectedSite);
+    (this.zones.material as THREE.MeshBasicMaterial).opacity = villages ? 0.88 : 0.5;
     for (let z = 0; z < GRID; z++)
       for (let x = 0; x < GRID; x++) {
         const c = city.cells[cellIndex(x, z)];
-        if (!c.zone || c.lot !== null) continue;
+        if (villages) {
+          const area = city.neighbourhoods.byCell.get(cellIndex(x, z));
+          if (!area) continue;
+          const p = cellCentre(x, z);
+          const selected = site.has(cellIndex(x, z));
+          s.box(CELL, 0.02, CELL, p.x, 0.1, p.z, VILLAGE_COLOURS[colourIndex(area)]);
+          for (const [dx, dz] of DIRS) {
+            const neighbour = city.cell(x + dx, z + dz);
+            if (neighbour?.zone === "residential" && (!selected || site.has(cellIndex(x + dx, z + dz)))) continue;
+            const thickness = selected ? 1 : 0.4;
+            const offset = (CELL - thickness) / 2;
+            s.box(dx ? thickness : CELL, 0.02, dz ? thickness : CELL, p.x + dx * offset, 0.14, p.z + dz * offset, selected ? 0xffda42 : 0xffffff);
+          }
+          any = true;
+          continue;
+        }
+        if (!c.zone || c.lot !== null || city.estateAt(x, z)) continue;
         const p = cellCentre(x, z);
         s.box(CELL - 0.8, 0.02, CELL - 0.8, p.x, 0.1, p.z, ZONE_COLORS[c.zone]);
         any = true;
@@ -322,13 +529,34 @@ export class BuildRenderer {
     this.trees.geometry = any ? s.build() : new THREE.BufferGeometry();
   }
 
-  /** Switch between the normal view and the satisfaction map. */
-  setMapMode(mode: "normal" | "satisfaction", sats: Map<number, Satisfaction>) {
+  focusSite(cells: number[], facing?: number) {
+    const xs = cells.map((i) => i % GRID), zs = cells.map((i) => Math.floor(i / GRID));
+    const x = Math.min(...xs), z = Math.min(...zs);
+    const w = Math.max(...xs) - x, h = Math.max(...zs) - z;
+    const centre = cellCentre(x + w / 2, z + h / 2);
+    const direction = this.camera.position.clone().sub(this.controls.target).normalize();
+    if (facing !== undefined) {
+      const [dx, dz] = DIRS[facing];
+      direction.set(dx - dz * 0.38, 0.68, dz + dx * 0.38).normalize();
+    }
+    const distance = Math.max(85, (Math.hypot(w, h) + 2) * CELL * 2.1);
+    this.controls.target.set(centre.x, facing !== undefined ? 10 : 0, centre.z);
+    this.camera.position.copy(this.controls.target).addScaledVector(direction, distance);
+    this.controls.update();
+  }
+
+  setMapMode(mode: MapMode, sats: Map<number, Satisfaction>, site?: number[]) {
+    if (mode !== this.mapMode || site !== this.selectedSite) this.lotVersion = -1;
+    this.selectedSite = site;
     this.mapMode = mode;
     this.sats = sats;
   }
 
-  private materialFor(lot: Lot): THREE.Material {
+  private materialFor(city: BuildCity, lot: Lot): THREE.Material {
+    if (this.mapMode === "neighbourhoods") {
+      const area = city.neighbourhoods.byCell.get(cellIndex(lot.x, lot.z));
+      return area ? this.villageMaterials[colourIndex(area)] : this.neutralMaterial;
+    }
     if (this.mapMode === "satisfaction") {
       const score = this.sats.get(lot.id)?.score;
       if (score === undefined || lot.stage !== "built") return this.neutralMaterial;
@@ -381,7 +609,7 @@ export class BuildRenderer {
       const extra = city.policies.classes.has(f.id) || !!f.buffer;
       const key = `${f.kind}${dir}${extra}`;
       const old = this.facilityMeshes.get(f.id);
-      const material = this.mapMode === "satisfaction" ? this.neutralMaterial : city.unpaid ? this.vacantMaterial : this.buildingMaterial;
+      const material = this.mapMode !== "normal" ? this.neutralMaterial : city.unpaid ? this.vacantMaterial : this.buildingMaterial;
       if (old?.key === key) {
         old.mesh.material = material;
         continue;
@@ -406,9 +634,9 @@ export class BuildRenderer {
     for (const lot of city.lots.values()) {
       const step = lot.stage === "construction" ? Math.floor(lot.progress * 4) : 9;
       const access = city.lotAccess(lot);
-      const dir = access?.dir ?? 2;
-      const material = this.materialFor(lot);
-      const key = `${lot.zone}${lot.level}${lot.size}${lot.stage}${step}${dir}`;
+      const dir = lot.tower?.dir ?? access?.dir ?? 2;
+      const material = this.materialFor(city, lot);
+      const key = `${lot.zone}${lot.level}${lot.size}${lot.stage}${step}${dir}:${lot.tower?.number}:${lot.tower?.floors}`;
       const old = this.buildings.get(lot.id);
       if (old?.key === key) {
         old.mesh.material = material;
@@ -416,8 +644,8 @@ export class BuildRenderer {
       }
       const built =
         lot.stage === "built"
-          ? createBuilding(lot.zone, lot.level, lot.seed)
-          : createConstruction([lot.size, lot.size], 3 + lot.level * (lot.size === 2 ? 9 : 3.2), 0.15 + lot.progress * 0.85);
+          ? lot.tower ? estateTower(lot.tower) : createBuilding(lot.zone, lot.level, lot.seed)
+          : createConstruction([lot.size, lot.size], lot.tower ? lot.tower.floors * 2.65 : 3 + lot.level * (lot.size === 2 ? 9 : 3.2), 0.15 + lot.progress * 0.85);
       const mesh = old?.mesh ?? new THREE.Mesh(undefined, material);
       if (old) mesh.geometry.dispose();
       mesh.geometry = built.geometry;
@@ -464,16 +692,28 @@ export class BuildRenderer {
     this.scene.add(bus);
     // signals and patrol cars
     const pole = new ShapeBuilder();
-    pole.box(0.25, 4.2, 0.25, 0, 0, 0, 0x4a4f55);
-    pole.box(0.6, 1.4, 0.5, 0, 3.2, 0.3, 0x2f3336);
-    this.signalPoles = new THREE.InstancedMesh(pole.build(), material, 256);
-    const lamp = new THREE.SphereGeometry(0.32, 10, 8);
-    this.signalLamps = new THREE.InstancedMesh(lamp, new THREE.MeshBasicMaterial({ color: 0xffffff }), 256);
+    pole.box(0.28, 4.8, 0.28, 0, 0, 0, 0x4a4f55);
+    // A broad, upward-facing head keeps the two indications legible from the map.
+    pole.box(3.32, 0.84, 1.8, -0.87, 4.36, 0, 0x252c34);
+    this.signalPoles = new THREE.InstancedMesh(pole.build(), material, GRID * GRID * 4);
+    const lamp = new THREE.SphereGeometry(0.54, 16, 10);
+    this.signalLamps = new THREE.InstancedMesh(lamp, new THREE.MeshBasicMaterial({ color: 0xffffff }), GRID * GRID * 4);
+    const arrow = new THREE.Shape();
+    arrow.moveTo(-2.38, 0);
+    arrow.lineTo(-1.55, 0.75);
+    arrow.lineTo(-1.55, 0.24);
+    arrow.lineTo(-0.74, 0.24);
+    arrow.lineTo(-0.74, -0.24);
+    arrow.lineTo(-1.55, -0.24);
+    arrow.lineTo(-1.55, -0.75);
+    arrow.closePath();
+    const face = new THREE.ShapeGeometry(arrow).rotateX(-Math.PI / 2).translate(0, 5.24, 0);
+    this.signalArrows = new THREE.InstancedMesh(face, new THREE.MeshBasicMaterial(), GRID * GRID * 4);
     this.patrolCars = new THREE.InstancedMesh(geo, material, 64);
-    for (const m of [this.signalPoles, this.signalLamps, this.patrolCars]) {
+    for (const m of [this.signalPoles, this.signalLamps, this.signalArrows, this.patrolCars]) {
       m.count = 0;
       m.frustumCulled = false;
-      m.castShadow = m !== this.signalLamps;
+      m.castShadow = m === this.signalPoles || m === this.patrolCars;
       this.scene.add(m);
     }
     const models = ["compact-hatchback-386417", "yellow-cab-8df4a0", "delivery-truck-a9537e", "city-bus-49fd97", "police-cruiser-a2d25e"];
@@ -519,28 +759,33 @@ export class BuildRenderer {
     }
   }
 
-  /** Signal poles at two corners of each signalled junction, and patrol cars at the kerb. */
+  /** One head per active approach, all driven by the same junction policy. */
   private showPolicies(city: BuildCity) {
+    this.footView.syncSignals(city);
     const m = new THREE.Matrix4(), q = new THREE.Quaternion(), up = new THREE.Vector3(0, 1, 0), one = new THREE.Vector3(1, 1, 1), pos = new THREE.Vector3();
-    let n = 0;
+    let n = 0, arrows = 0;
     this.lampAxis = [];
-    const corner = CELL / 2 - 0.5;
     for (const [cell] of city.policies.signals) {
-      const c = cellCentre(cell % GRID, (cell / GRID) | 0);
-      // the north-east pole faces east–west traffic, the south-west pole north–south traffic
-      for (const [sx, sz, axis] of [[1, -1, "x"], [-1, 1, "z"]] as const) {
-        if (n >= 256) break;
-        q.setFromAxisAngle(up, axis === "x" ? Math.PI / 2 : 0);
-        m.compose(pos.set(c.x + sx * corner, 0, c.z + sz * corner), q, one);
+      const arms = city.roads.junctions.get(cell);
+      if (!arms) continue;
+      for (const { x, z, dx, dz, width, movements } of arms.values()) {
+        const lateral = width * CELL / 2 - KERB_WIDTH / 2;
+        q.setFromAxisAngle(up, Math.atan2(dx, dz));
+        pos.set(x + dx * 2.55 + dz * lateral, city.cells[cell].water ? 0.6 : 0, z + dz * 2.55 - dx * lateral);
+        const hasLeft = movements.some((lane) => lane.includes(-1));
+        m.compose(pos, q, one);
         this.signalPoles.setMatrixAt(n, m);
-        const lampAt = new THREE.Vector3(0, 3.9, 0.62).applyQuaternion(q).add(pos);
+        if (hasLeft) this.signalArrows.setMatrixAt(arrows, m);
+        const lampAt = new THREE.Vector3(hasLeft ? 0 : -0.87, 5.25, 0).applyQuaternion(q).add(pos);
         m.makeTranslation(lampAt.x, lampAt.y, lampAt.z);
         this.signalLamps.setMatrixAt(n, m);
-        this.lampAxis.push({ cell, axis });
+        this.lampAxis.push({ cell, axis: dx ? "x" : "z", arrow: hasLeft ? arrows++ : -1 });
         n++;
       }
     }
     this.signalPoles.count = this.signalLamps.count = n;
+    this.signalArrows.count = arrows;
+    this.signalArrows.instanceMatrix.needsUpdate = true;
     this.signalPoles.instanceMatrix.needsUpdate = this.signalLamps.instanceMatrix.needsUpdate = true;
     let k = 0;
     for (const cell of city.policies.patrols) {
@@ -562,10 +807,12 @@ export class BuildRenderer {
   private updateSignals(traffic: Traffic) {
     const col = new THREE.Color();
     this.lampAxis.forEach((l, i) => {
-      const green = traffic.signalGreen(l.cell);
-      this.signalLamps.setColorAt(i, col.set(green === l.axis ? 0x3ddc5a : green === null ? 0xffc23d : 0xe8483a));
+      const light = traffic.signalLight(l.cell, l.axis, l.arrow >= 0);
+      this.signalLamps.setColorAt(i, col.set(light === "green" ? 0x3dea72 : light === "amber" ? 0xffc23d : 0xfa453c));
+      if (l.arrow >= 0) this.signalArrows.setColorAt(l.arrow, col.set(light === "left" ? 0x34ff80 : 0x40504c));
     });
     if (this.signalLamps.instanceColor) this.signalLamps.instanceColor.needsUpdate = true;
+    if (this.signalArrows.instanceColor) this.signalArrows.instanceColor.needsUpdate = true;
   }
 
   /** River colour from clean blue to murky green-brown, row by row. */
@@ -624,6 +871,7 @@ export class BuildRenderer {
   }
 
   updateCars(traffic: Traffic) {
+    this.footView.update(traffic.pedestrians, this.camera);
     const counts = [0, 0, 0, 0];
     this.updateSignals(traffic);
     const m = new THREE.Matrix4();

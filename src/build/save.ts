@@ -3,6 +3,8 @@ import { BuildCity, GRID, type Lot } from "./city";
 import { COSTS, type Facility } from "./facilities";
 import { emptyPolicies, type SignalMode, type TaxLevel } from "./policies";
 import { emptyCommunity, type CommunityState } from "./community";
+import type { NeighbourhoodSave } from "./neighbourhoods";
+import { sectionCells, type Section } from "./roads";
 
 /** Saved build-mode city. Cars are not saved; they set off again after loading. */
 export interface BuildSave {
@@ -12,6 +14,7 @@ export interface BuildSave {
   rng: number;
   nextLotId: number;
   roads: string;
+  sections?: Section[];
   zones: string;
   trees: string;
   lots: Lot[];
@@ -35,7 +38,12 @@ export interface BuildSave {
     classes: number[];
   };
   /** Added in phase 5. */
-  community?: Omit<CommunityState, "rebuildHold" | "councils"> & { rebuildHold: [number, number][]; councils: [number, number][] };
+  community?: Omit<CommunityState, "rebuildHold" | "councils" | "redevelopments"> & {
+    rebuildHold: [number, number][];
+    councils: [number, number][];
+    redevelopments?: CommunityState["redevelopments"];
+  };
+  neighbourhoods?: NeighbourhoodSave;
 }
 
 const KEY = "our-town-build-v1";
@@ -44,15 +52,17 @@ const CODE_ZONE: Record<string, Zone> = { r: "residential", c: "commercial", i: 
 
 export function serialize(city: BuildCity): BuildSave {
   return {
+    neighbourhoods: city.neighbourhoods.save(),
     version: 1,
     grid: GRID,
     hours: city.hours,
     rng: city.rng.state,
     nextLotId: city.nextLotId,
     roads: city.cells.map((c) => (c.road ? "1" : "0")).join(""),
+    sections: city.cells.flatMap((c, i) => [c.x, c.z].filter((s): s is Section => s?.first === i)),
     zones: city.cells.map((c) => (c.zone ? ZONE_CODE[c.zone] : ".")).join(""),
     trees: city.cells.map((c) => (c.tree ? "1" : "0")).join(""),
-    lots: [...city.lots.values()].map((l) => ({ ...l })),
+    lots: structuredClone([...city.lots.values()]),
     facilities: [...city.facilities.values()].map((f) => ({ ...f })),
     nextFacilityId: city.nextFacilityId,
     budget: city.budget,
@@ -67,6 +77,7 @@ export function serialize(city: BuildCity): BuildSave {
     },
     community: {
       ...city.community,
+      redevelopments: structuredClone(city.community.redevelopments),
       rebuildHold: [...city.community.rebuildHold],
       councils: [...city.community.councils],
     },
@@ -75,7 +86,7 @@ export function serialize(city: BuildCity): BuildSave {
 
 export function deserialize(data: BuildSave): BuildCity {
   if (data.version !== 1 || data.grid !== GRID) throw new Error("다른 형식의 저장 기록이에요.");
-  const city = new BuildCity();
+  const city = new BuildCity(undefined, data.neighbourhoods);
   city.hours = data.hours;
   city.rng.state = data.rng;
   city.nextLotId = data.nextLotId;
@@ -86,6 +97,12 @@ export function deserialize(data: BuildSave): BuildCity {
     c.lot = null;
     c.facility = null;
   });
+  for (const s of data.sections ?? []) {
+    if ((s.axis !== "x" && s.axis !== "z") || (s.width !== 2 && s.width !== 3 && s.width !== 4)) continue;
+    const band = sectionCells(s);
+    if (s.axis === "z" && s.first % GRID + s.width > GRID) continue;
+    if (band.every((i) => city.cells[i]?.road)) for (const i of band) city.cells[i][s.axis] = s;
+  }
   city.lots.clear();
   for (const lot of data.lots) {
     city.lots.set(lot.id, { ...lot });

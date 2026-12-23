@@ -47,13 +47,13 @@ export const POLICY_TYPES: Record<PolicyId, PolicyType> = {
     group: "traffic",
     emoji: "🚦",
     name: "신호등",
-    short: "두 방향이 함께 지나가요",
-    text: "마주 보는 두 방향이 함께 지나가요",
+    short: "좌회전 신호도 켜져요",
+    text: "초록불에 직진·우회전하고, 초록 화살표에 좌회전해요. 보행 신호가 켜지면 차는 모두 기다려요.",
     downside: "차가 없어도 빨간불이면 서서 기다려요. 한가한 교차로는 오히려 느려질 수 있어요.",
     scope: "place",
     cost: 40,
     upkeep: 3,
-    where: "길이 셋이나 넷 만나는 교차로를 눌러요. 다시 누르면 초록불 시간을 바꾸거나 없앨 수 있어요.",
+    where: "삼거리나 사거리를 눌러요. 좌회전할 차가 기다리면 화살표가 켜져요. 다시 누르면 직진 시간을 바꾸거나 신호등을 없앨 수 있어요.",
   },
   bus: {
     group: "traffic",
@@ -192,9 +192,10 @@ export const TAX_LEVELS: Record<TaxLevel, { name: string; rate: number; satisfac
 /** Signal timing: equal green, longer green east–west (가로), or north–south (세로). */
 export type SignalMode = 0 | 1 | 2;
 export const SIGNAL_MODES = ["양쪽 같게", "가로 길 오래", "세로 길 오래"] as const;
-/** Driving seconds of one full signal cycle, and of the all-red gap after each green. */
+/** Base cycle in driving seconds. Add a protected phase only for waiting left turns. */
 export const SIGNAL_CYCLE = 9;
 export const SIGNAL_CLEAR = 0.8;
+export const SIGNAL_LEFT = 3.2;
 export const SIGNAL_SPLIT: Record<SignalMode, number> = { 0: 0.5, 1: 0.7, 2: 0.3 };
 
 /** Range in cells of a parking patrol and of a shared car park; and car park places. */

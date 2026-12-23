@@ -64,6 +64,19 @@ export class ShapeBuilder {
     this.add(new THREE.BoxGeometry(w, h, d).translate(x, y + h / 2, z), hex);
   }
 
+  /** A strip with different lateral bounds at the two ends (road, kerb or paint). */
+  strip(horizontal: boolean, from: number, to: number, a: [number, number], b: [number, number], y: number, height: number, hex: number) {
+    const g = new THREE.BoxGeometry(1, height, 1);
+    const p = g.getAttribute("position");
+    for (let i = 0; i < p.count; i++) {
+      const end = (horizontal ? p.getX(i) : p.getZ(i)) > 0;
+      const side = (horizontal ? p.getZ(i) : p.getX(i)) > 0 ? 1 : 0;
+      const along = end ? to : from, across = (end ? b : a)[side];
+      p.setXYZ(i, horizontal ? along : across, y + height / 2 + p.getY(i), horizontal ? across : along);
+    }
+    this.add(g, hex);
+  }
+
   /** Box tilted about its own X axis (awnings, ramps), then placed with its centre at x/y/z. */
   tiltedBox(w: number, h: number, d: number, tilt: number, x: number, y: number, z: number, hex: number) {
     this.add(new THREE.BoxGeometry(w, h, d).rotateX(tilt).translate(x, y, z), hex);

@@ -1,10 +1,14 @@
 {
   "productionBuild": true,
+  "buildMode": {
+    "fullSizeMap": true,
+    "residentsPanel": true
+  },
   "livingCity": {
     "defaultEntry": true,
     "timePreserved": true,
     "sharedPolicy": true,
-    "budget": 75,
+    "budget": 272,
     "communityMeeting": true,
     "participationOnMap": true,
     "workerRestore": true,
@@ -91,9 +95,9 @@
   "logistics": {
     "modelVersion": "goods-delivery-v2",
     "deliveredBefore": 129.3299999999998,
-    "deliveredAfter": 83.9550000000009,
+    "deliveredAfter": 74.02500000000086,
     "unmetBefore": 98.07909318056772,
-    "unmetAfter": 122.26713453668444,
+    "unmetAfter": 128.24819763261928,
     "trucks": 3,
     "observationSeconds": 600
   },
@@ -128,10 +132,11 @@
   "afterArrived": 87,
   "observationSeconds": 420,
   "scriptPaths": [
-    "/assets/index-DgOa2-_3.js",
-    "/assets/main-lyoZzkGI.js",
-    "/assets/map-layers-xQCikQfB.js",
-    "/assets/three-DJOFj4rQ.js"
+    "/assets/index-BKDsjyRa.js",
+    "/assets/main-zuOVGxQj.js",
+    "/assets/defineProperty-BbfpZ9Tg.js",
+    "/assets/map-layers-D7q5w9-r.js",
+    "/assets/three-BAdf10J9.js"
   ],
   "errors": []
 }

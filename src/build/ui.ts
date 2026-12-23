@@ -1,6 +1,14 @@
 import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
 import type { Demand, Satisfaction, Totals } from "./growth";
 import type { Lot } from "./city";
+import type { MapMode } from "./render";
+import { DURATIONS, type planEstate } from "./estate";
+import { estateMap } from "./estate-map";
+import {
+  SITE_CELLS, SITE_HOMES, MEETING_HOUR, APPROVAL_TRUST, MOVING_GRANT, awaitingMayor, joined,
+  requiredMembers, siteName, siteStage, type Redevelopment, type ReviewAction, type siteImpact,
+} from "./redevelopment";
+import { lanesPerDirection, type RoadWidth } from "./roads";
 import { FACILITY_ORDER, FACILITY_TYPES, type FacilityKind } from "./facilities";
 import { PROBLEM_INFO, type Problem, type ProblemKind } from "./problems";
 import {
@@ -75,10 +83,13 @@ export interface UIHandlers {
   tool(tool: Tool, zone: Zone, facility: FacilityKind, policy: PolicyId | null): void;
   policyAction(id: PolicyId, action: PolicyAction): void;
   openRebuild(id: number): void;
+  locateSite(site: Redevelopment): void;
+  reviewSite(site: Redevelopment): void;
+  planSite(site: Redevelopment): void;
   decideRebuild(id: number, choice: RebuildChoice): void;
   answerActivity(index: number, support: boolean): void;
   decideVote(alsoFewest: boolean): void;
-  mapMode(on: boolean): void;
+  mapMode(mode: MapMode): void;
   pause(): void;
   speed(): void;
   closeLot(): void;
@@ -100,7 +111,7 @@ const ZONE_CARDS: { zone: Zone; emoji: string; text: string; color: string }[] =
 ];
 
 const HINTS: Record<Exclude<Tool, null>, string> = {
-  road: "한 손가락으로 끌어서 곧은 길을 그려요. 두 손가락으로 지도를 움직여요.",
+  road: "빈 땅에 그리면 새 길이 생겨요. 기존 길을 따라 그리면 넓어져요.",
   zone: "길에 붙은 칸에는 작은 건물이 생겨요. 뒤 칸까지 칠해 두면 나중에 아파트 같은 큰 건물(2×2)을 지을 수 있어요.",
   clear: "끌어서 고른 곳의 길·구역·건물을 지워요. 쓴 돈은 돌아오지 않아요.",
   facility: "길에 붙은 곳에 손가락을 대고 움직여 자리를 고른 뒤 떼면 지어져요. 동그라미는 시설이 돕는 범위예요.",
@@ -109,6 +120,8 @@ const HINTS: Record<Exclude<Tool, null>, string> = {
 };
 
 export class BuildUI {
+  roadWidth: RoadWidth = 1;
+  roadSide: 1 | -1 = 1;
   readonly root = el("div", "b-ui");
   private stats = el("div", "b-stats");
   private bars = new Map<Zone, HTMLElement>();
@@ -134,13 +147,15 @@ export class BuildUI {
   /** Problem kinds open now, to mark their policy tabs. */
   private openKinds = new Set<ProblemKind>();
   private panel = el("div", "b-panel");
+  private footCount = el("small", "activity");
   private communityView: CommunityView | null = null;
   private trustEl = el("div", "b-trust");
   private decisionPins = new Map<string, HTMLButtonElement>();
   private peopleCard: HTMLElement | null = null;
   private budgetNote = el("div", "b-budget");
-  private mapBtn = el("button", "b-map", "🗺️ 만족도 지도");
-  private mapOn = false;
+  private map: MapMode = "normal";
+  private villageInfo = el("div", "b-legend b-villages");
+  private mapButtons = new Map<MapMode, HTMLButtonElement>();
   private legend = el(
     "div",
     "b-legend",
@@ -175,15 +190,17 @@ export class BuildUI {
       demand.appendChild(b);
     }
     this.demandNote.hidden = true;
-    this.mapBtn.onclick = () => {
-      this.mapOn = !this.mapOn;
-      this.mapBtn.classList.toggle("on", this.mapOn);
-      this.mapBtn.textContent = this.mapOn ? "🗺️ 지도 끄기" : "🗺️ 만족도 지도";
-      this.legend.hidden = !this.mapOn;
-      h.mapMode(this.mapOn);
-    };
-    this.legend.hidden = true;
-    board.append(title, this.stats, this.trustEl, this.budgetNote, demand, this.demandNote, this.mapBtn);
+    const maps = el("div", "b-maps");
+    const layers = [["satisfaction", "만족도 지도"], ["neighbourhoods", "동네 지도"]] as const;
+    for (const [mode, title] of layers) {
+      const b = el("button", "b-map", title);
+      this.mapButtons.set(mode, b);
+      b.setAttribute("aria-pressed", "false");
+      b.onclick = () => this.showMap(this.map === mode ? "normal" : mode);
+      maps.appendChild(b);
+    }
+    this.legend.hidden = this.villageInfo.hidden = true;
+    board.append(title, this.stats, this.trustEl, this.budgetNote, demand, this.demandNote, maps);
 
     // 도구 카드
     const tools: { id: Tool | "locked"; emoji: string; name: string }[] = [
@@ -217,7 +234,33 @@ export class BuildUI {
     this.tip.hidden = true;
     const rotate = el("div", "b-rotate", "📱↻<br />패드를 가로로 돌려 주세요");
     this.panel.hidden = true;
-    this.root.append(this.pins, board, this.panel, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, clock, this.toastEl, this.tip, rotate);
+    this.root.append(this.pins, board, this.panel, this.goal, this.deck, this.hand, this.hint, this.note, this.legend, this.villageInfo, clock, this.toastEl, this.tip, rotate);
+  }
+
+  private showMap(mode: MapMode) {
+    this.map = mode;
+    for (const [name, button] of this.mapButtons) button.setAttribute("aria-pressed", String(mode === name));
+    this.legend.hidden = mode !== "satisfaction";
+    this.villageInfo.hidden = mode !== "neighbourhoods";
+    if (mode === "neighbourhoods") this.setTool(null);
+    this.h.mapMode(mode);
+  }
+
+  showNeighbourhood(count: number, selected?: { id: number; colour: number; blocks: number; cells: number; households: number; site?: Redevelopment }) {
+    if (!selected) {
+      this.villageInfo.textContent = count
+        ? `동네 ${count}곳 · 색칠된 주거지를 눌러 보세요`
+        : "길 옆에 주거 구역을 칠하면 동네가 생겨요";
+      return;
+    }
+    const { id, colour, blocks, cells, households } = selected;
+    this.villageInfo.innerHTML = `<b><i style="background:#${colour.toString(16).padStart(6, "0")}"></i>새봄 ${id}마을</b><span>블록 ${blocks}개 · 주거 ${cells}칸 · ${households}가구</span>`;
+    const site = selected.site;
+    if (site) {
+      const stage = siteStage(site);
+      this.villageInfo.appendChild(el("span", "site-label",
+        `${site.district}구역 ${stage} · ${site.cells.length}칸 · ${site.works ? site.works.layout.towers.length + "개 동" : site.households + "가구 중 " + joined(site) + "가구 가입"}`));
+    }
   }
 
   setTool(tool: Tool, zone = this.zone, facility = this.facility) {
@@ -228,7 +271,7 @@ export class BuildUI {
     this.deck.querySelectorAll<HTMLElement>(".b-card").forEach((b) => b.classList.toggle("sel", b.dataset.tool === tool));
     this.hand.innerHTML = "";
     this.hand.className = "b-hand" + (tool === "policy" ? " policy" : "");
-    this.hand.hidden = tool !== "zone" && tool !== "facility" && tool !== "policy";
+    this.hand.hidden = tool !== "zone" && tool !== "facility" && tool !== "policy" && tool !== "road";
     this.panel.hidden = tool !== "people";
     if (tool === "policy") return this.renderPolicies();
     if (tool === "people") {
@@ -236,6 +279,22 @@ export class BuildUI {
       this.renderCommunity();
       this.h.tool(tool, zone, facility, null);
       return;
+    }
+    if (tool === "road") {
+      this.hand.classList.add("roads");
+      for (const width of [1, 2, 3] as const) {
+        const lanes = lanesPerDirection(width) * 2;
+        const button = el("button", "b-card" + (this.roadWidth === width ? " sel" : ""),
+          `<span class="road-sample" style="height:${width * 8}px;--pitch:${width * 8 / lanes}px"></span><b>왕복 ${lanes}차로</b><small>너비 ${width}칸</small>`);
+        button.setAttribute("aria-pressed", String(width === this.roadWidth));
+        button.onclick = () => { this.roadWidth = width; this.setTool("road"); };
+        this.hand.appendChild(button);
+      }
+      if (this.roadWidth > 1) {
+        const flip = el("button", "b-card", `<span class="emoji">↔</span><b>확장 방향</b><small>${this.roadSide > 0 ? "남쪽 · 동쪽" : "북쪽 · 서쪽"}</small>`);
+        flip.onclick = () => { this.roadSide = this.roadSide > 0 ? -1 : 1; this.setTool("road"); };
+        this.hand.appendChild(flip);
+      }
     }
     if (tool === "facility")
       for (const kind of FACILITY_ORDER) {
@@ -268,12 +327,24 @@ export class BuildUI {
     const t = view.state.trust;
     const face = t >= 70 ? "😊" : t >= 40 ? "🙂" : "😟";
     this.trustEl.innerHTML = `<span>🤝 주민 신뢰</span><span class="bar"><i style="width:${t}%"></i></span><b>${face} ${t}</b>`;
-    const waiting = view.state.rebuilds.length + view.state.activities.filter((a) => !a.answered).length + (view.state.vote ? 1 : 0);
+    const waiting = view.state.rebuilds.length + view.state.redevelopments.filter(awaitingMayor).length +
+      view.state.activities.filter((a) => !a.answered).length + (view.state.vote ? 1 : 0);
     if (this.peopleCard) this.peopleCard.dataset.count = waiting ? String(waiting) : "";
     if (this.current === "people") this.renderCommunity();
   }
 
   /** Residents panel: trust, decisions waiting, the council and its activities, the town notebook. */
+  setFootTraffic(walkers: readonly { waiting: boolean; crossing?: number }[]) {
+    if (this.current !== "people") return;
+    let waiting = 0, crossing = 0;
+    for (const w of walkers) {
+      if (w.waiting) waiting++;
+      if (w.crossing !== undefined) crossing++;
+    }
+    const status = `🚶 걷는 중 ${walkers.length - waiting - crossing}명 · 횡단 대기 ${waiting}명 · 건너는 중 ${crossing}명`;
+    if (this.footCount.textContent !== status) this.footCount.textContent = status;
+  }
+
   private renderCommunity() {
     const v = this.communityView;
     if (!v) return;
@@ -295,6 +366,7 @@ export class BuildUI {
           }</small>`,
       ),
     );
+    this.panel.appendChild(this.footCount);
     // decisions waiting
     const sec = (title: string) => {
       const s = el("section", "", `<h3>${title}</h3>`);
@@ -303,6 +375,13 @@ export class BuildUI {
     };
     const todo = sec("📝 기다리는 결정");
     let any = false;
+    for (const site of c.redevelopments.filter(awaitingMayor)) {
+      any = true;
+      const text = site.hearing ? "공청회 의견을 보고 사업 승인 여부를 정해요" : "조합의 신청을 보고 주민 공청회를 열 수 있어요";
+      const b = el("button", "item", `🏘️ <b>${siteName(site)} 재개발 승인 요청</b><small>${text}</small>`);
+      b.onclick = () => this.h.reviewSite(site);
+      todo.appendChild(b);
+    }
     if (c.vote) {
       any = true;
       const b = el("button", "item", `🗳️ <b>주민참여예산 투표 결과</b><small>주민이 고른 일을 할지 정해요</small>`);
@@ -331,6 +410,54 @@ export class BuildUI {
       todo.appendChild(box);
     });
     if (!any) todo.appendChild(el("small", "", "지금은 기다리는 결정이 없어요."));
+    const projects = sec("🏘️ 아파트 단지 재개발");
+    if (!c.redevelopments.length) projects.appendChild(el("small", "",
+      `한 블록에 아파트를 지을 땅이 ${SITE_CELLS}칸 이상 이어지고 바깥 길과 연결된 집 ${SITE_HOMES}채 이상에 주민이 살면 후보지가 돼요. 길 옆에 주거 구역을 두 줄로 칠해 보세요.`));
+    for (const site of c.redevelopments) {
+      const members = joined(site), target = requiredMembers(site.households);
+      const formed = site.formed !== null;
+      const card = el("div", "site" + (formed ? " formed" : ""),
+        `<div class="row"><b>${siteName(site)}</b><strong>${siteStage(site)}</strong></div>
+         <small>주거 ${site.cells.length}칸 · ${site.households}가구 중 ${members}가구 가입</small>
+         <div class="bar"><i style="width:${100 * members / site.households}%"></i></div>`);
+      let detail = `오전 ${MEETING_HOUR}시에 이웃을 만나요. ${target}가구 이상이 가입하면 조합을 만들어요. 주민 신뢰가 높을수록 빨리 모여요.`;
+      const w = site.works;
+      if (w) {
+        const complete = w.phase === "complete";
+        const count = w.layout.towers.length;
+        const percent = w.phase === "complete" ? site.households / w.layout.capacity : (v.hours - w.since) / DURATIONS[w.phase];
+        card.querySelector("small")!.textContent = complete
+          ? `${count}개 동 · ${site.households} / ${w.layout.capacity}가구 입주`
+          : `${count}개 동 · 임시 거처 ${w.away}가구 · ${Math.floor(percent * 100)}% 진행`;
+        card.querySelector<HTMLElement>(".bar i")!.style.width = `${percent * 100}%`;
+        detail = w.phase === "complete" ? `기존 ${w.households}가구가 먼저 돌아왔어요. 빈집에는 일자리가 있고 살기 좋으면 새 이웃이 들어와요.`
+          : `${DURATIONS[w.phase] - (v.hours - w.since)}시간 뒤 ${w.phase === "moving" ? "철거를 시작해요" : w.phase === "demolition" ? "아파트를 지어요" : "원래 살던 주민들이 돌아와요"}.`;
+      } else if (site.approval) {
+        const a = site.approval;
+        const plan = a.reserved ? `이사비 확보 💰${a.reserved}.` : a.plan === "direct" ? "공청회 없이 승인했어요." : "공청회 뒤 원안대로 승인했어요.";
+        detail = `${Math.floor(a.hour / 24) + 1}일차 · ${plan} 이주와 철거는 아직 시작하지 않았어요.`;
+        const h = site.hearing;
+        if (h) detail += ` 공청회 당시 ${h.households}가구 중 ${h.yes + (a.plan === "support" ? h.conditional : 0)}가구가 이 계획에 찬성했어요.`;
+      } else if (site.deferredUntil !== undefined) {
+        detail = `조합이 ${site.deferredUntil - v.hours}시간 뒤에 사업 승인을 다시 요청해요.`;
+      } else if (formed) {
+        detail = `${Math.floor(site.formed! / 24) + 1}일차 조합 결성 · ${site.hearing ? "공청회 의견을 동네 수첩에 남겼어요." : "조합이 시장님의 답을 기다려요."}`;
+      }
+      card.appendChild(el("small", "", detail));
+      if (site.approval && !w) {
+        const start = el("button", "primary", "단지 배치도와 이주 계획 보기");
+        start.onclick = () => this.h.planSite(site);
+        card.appendChild(start);
+      }
+      const locate = el("button", "", w ? "단지 보러 가기" : "지도에서 보기");
+      locate.onclick = () => {
+        if (w) this.setTool(null);
+        this.showMap(w ? "normal" : "neighbourhoods");
+        this.h.locateSite(site);
+      };
+      card.appendChild(locate);
+      projects.appendChild(card);
+    }
     // council
     const council = sec("🏛️ 주민자치회");
     if (!v.centres) council.appendChild(el("small", "", `🏛️ 주민센터를 짓고 주민 신뢰가 ${COUNCIL_TRUST} 이상이면 주민이 스스로 자치회를 만들어요.`));
@@ -355,7 +482,7 @@ export class BuildUI {
     // participatory budget
     const vote = sec("🗳️ 주민참여예산");
     vote.appendChild(
-      el("small", "", v.people >= VOTE_PEOPLE ? "사흘마다 오전 10시에 동네마다 하고 싶은 일을 내고 주민이 투표해요." : `인구가 ${VOTE_PEOPLE}명이 되면 열려요. (지금 ${v.people}명)`),
+      el("small", "", v.people >= VOTE_PEOPLE ? "사흘마다 오전 10시에 투표해요. 투표할 때는 가까이 사는 주민끼리 최대 세 모둠으로 나눠 제안해요." : `인구가 ${VOTE_PEOPLE}명이 되면 열려요. (지금 ${v.people}명)`),
     );
     // notebook
     const book = sec("📓 동네 수첩");
@@ -363,10 +490,57 @@ export class BuildUI {
     for (const e of c.log.slice(0, 8)) book.appendChild(el("div", "log", `<span>${Math.floor(e.hour / 24) + 1}일 ${e.hour % 24}시</span> ${e.icon} ${e.text}`));
   }
 
+  openEstatePlan(site: Redevelopment, plan: ReturnType<typeof planEstate>, budget: number, pick: (go: boolean) => void) {
+    const { layout, households, error, adjustment } = plan;
+    const cost = adjustment > 0 ? `추가 이사비 💰${adjustment}` : adjustment < 0 ? `남은 이사비 💰${-adjustment} 반환` : "추가 예산 없음";
+    const floors = layout.towers.map((t) => `${t.number}동 ${t.floors}층`).join(" · ");
+    const info = `<b>${siteName(site)} · ${site.cells.length}칸</b>
+      ${estateMap(site.cells, layout)}
+      <span class="review-facts"><b>아파트 ${layout.towers.length}개 동</b><b>총 ${layout.capacity}가구</b><b>기존 ${households}가구 우선</b></span>
+      ${floors}<br>이주 ${DURATIONS.moving}시간 → 철거 ${DURATIONS.demolition}시간 → 공사 ${DURATIONS.building}시간<br>
+      주민이 임시 거처로 옮기면 그동안 도시 인구가 줄어요. 모두 돌아온 뒤에 새 이웃을 받아요.`;
+    this.openChoice("🏘️ 단지 배치도와 이주 계획", [], [{
+      label: "이주 시작 후 철거·공사 진행", disabled: !!error || adjustment > budget,
+      effect: error || `${cost} · ${adjustment > budget ? "예산이 부족해요" : "시작하면 준공까지 단지 안 땅을 바꿀 수 없어요"}`,
+    }], (i) => {
+      if (i === 0) this.showMap("normal");
+      pick(i === 0);
+    }, info, "지금은 시작하지 않기");
+  }
+
+  openSiteReview(site: Redevelopment, impact: ReturnType<typeof siteImpact>, budget: number, pick: (choice: ReviewAction | null) => void) {
+    const { buildings, households, cost } = impact;
+    const h = site.hearing;
+    const summary = `<b>${siteName(site)} · 아파트 단지 계획</b>
+      <span class="review-facts"><span>주거지 <b>${site.cells.length}칸</b></span><span>기존 주택 <b>${buildings}채</b></span><span>이주 예상 <b>${households}가구</b></span></span>`;
+    const survey = h ? `<span class="review-survey">
+      <b>${Math.floor(h.hour / 24) + 1}일차 주민 의견 · ${h.households}가구</b>
+      <span class="opinion-bar" aria-hidden="true"><i style="flex:${h.yes}"></i><i style="flex:${h.conditional}"></i><i style="flex:${h.no}"></i></span>
+      <span class="opinion-key"><span>찬성 ${h.yes}</span><span>이사비 지원 시 찬성 ${h.conditional}</span><span>반대 ${h.no}</span></span>
+      </span>` : "조합이 여러 동의 아파트를 함께 짓자고 신청했어요. 조합원도 이번 계획에는 반대할 수 있어요.";
+    const voices = h ? [
+      { who: "찬성", text: "계단 오르기가 힘들어요. 엘리베이터가 있는 집에서 살고 싶어요." },
+      { who: "조건부 찬성", text: "공사하는 동안 다른 집에 살아야 해요. 이사비를 도와주시면 찬성할게요." },
+      { who: "반대", text: "이웃과 오래 살던 집이에요. 지금 집을 고쳐서 계속 살고 싶어요." },
+    ] : [];
+    const options: (ChoiceOption & { action: ReviewAction })[] = h ? [
+      { action: "support", label: "이사비를 마련하고 승인", disabled: budget < cost,
+        effect: `찬성 ${h.yes + h.conditional}가구 · 가구당 💰${MOVING_GRANT} · 총 💰${cost} · 신뢰 +${APPROVAL_TRUST.support}${budget < cost ? " · 예산 부족" : ""}` },
+      { action: "original", label: "원안대로 승인", effect: `찬성 ${h.yes}가구 · 이사비 지원 없음 · 신뢰 ${APPROVAL_TRUST.original}` },
+    ] : [
+      { action: "hear", label: "주민 공청회 열기", effect: "찬반 의견을 듣고 이사비 지원 여부도 정할 수 있어요." },
+      { action: "direct", label: "공청회 없이 바로 승인", effect: `이사비 지원 없음 · 신뢰 ${APPROVAL_TRUST.direct}` },
+    ];
+    options.push({ action: "defer", label: "승인 보류", effect: "이틀 뒤 조합이 다시 신청해요. 예산과 신뢰는 그대로예요." });
+    this.openChoice(h ? "🗣️ 재개발 공청회" : "🏘️ 재개발 사업 승인 요청", voices, options,
+      (i) => pick(i === null ? null : options[i].action),
+      `${summary}${survey}<span class="review-budget">예산 💰${budget} · 승인해도 바로 철거하지 않아요.</span>`, "결정하지 않고 닫기");
+  }
+
   /** A choice with voices (meetings before big facilities). */
-  openChoice(title: string, voices: { who: string; text: string }[], options: ChoiceOption[], pick: (index: number | null) => void) {
+  openChoice(title: string, voices: { who: string; text: string }[], options: ChoiceOption[], pick: (index: number | null) => void, lead = "🗣️ 주민 회의에서 나온 이야기", closeLabel = "닫기 (짓지 않기)") {
     const modal = el("div", "b-modal b-meeting");
-    const box = el("div", "", `<h2>${title}</h2><p class="lead">🗣️ 주민 회의에서 나온 이야기</p>` + voices.map((v) => `<div class="voice"><b>${v.who}</b> “${v.text}”</div>`).join(""));
+    const box = el("div", "", `<h2>${title}</h2><p class="lead">${lead}</p>` + voices.map((v) => `<div class="voice"><b>${v.who}</b> “${v.text}”</div>`).join(""));
     const list = el("div", "options");
     options.forEach((o, i) => {
       const b = el("button", "option", `<b>${o.label}</b><small>${o.effect}</small>`);
@@ -377,7 +551,7 @@ export class BuildUI {
       };
       list.appendChild(b);
     });
-    const cancel = el("button", "plain", "닫기 (짓지 않기)");
+    const cancel = el("button", "plain", closeLabel);
     cancel.onclick = () => {
       modal.remove();
       pick(null);
@@ -424,9 +598,9 @@ export class BuildUI {
     const box = el(
       "div",
       "",
-      `<h2>🗳️ 주민참여예산 투표 결과</h2><p class="lead">동네마다 하고 싶은 일을 내고, 주민이 자기 동네의 불편에 따라 투표했어요.</p>${rows}` +
+      `<h2>🗳️ 주민참여예산 투표 결과</h2><p class="lead">가까이 사는 주민끼리 모둠을 만들어 제안하고, 각자 겪는 불편에 따라 투표했어요.</p>${rows}` +
         (fewest !== winner
-          ? `<p class="minority">🤔 표가 가장 적은 <b>${fewest.area.name}</b>은 사는 사람이 적어서 표가 적어요. 그 동네의 불편: “${fewest.because}”</p>`
+          ? `<p class="minority">🤔 표가 가장 적은 <b>${fewest.area.name}</b>의 의견도 살펴봐요. “${fewest.because}”</p>`
           : ""),
     );
     const list = el("div", "options");
@@ -462,11 +636,10 @@ export class BuildUI {
         this.decisionPins.delete(k);
       }
     for (const p of list) {
-      if (this.decisionPins.has(p.key)) continue;
-      const pin = el("button", "b-pin decide", `${p.emoji}<b>?</b>`);
+      const pin = this.decisionPins.get(p.key) ?? el("button", "b-pin decide", `${p.emoji}<b>?</b>`);
       pin.setAttribute("aria-label", p.label);
       pin.onclick = p.onClick;
-      this.pins.appendChild(pin);
+      if (!pin.parentElement) this.pins.appendChild(pin);
       this.decisionPins.set(p.key, pin);
     }
   }
@@ -639,7 +812,7 @@ export class BuildUI {
       )
       .join("");
     this.note.innerHTML =
-      `<h2>${lot.stage === "construction" ? "🏗️ " : ""}${level.name} · ${lot.level}단계</h2>` +
+      `<h2>${lot.stage === "construction" ? "🏗️ " : ""}${lot.tower ? "단지 아파트 " + lot.tower.number + "동" : level.name + " · " + lot.level + "단계"}</h2>` +
       `<div>${lot.occupants ? `${lot.occupants}${unit === "명이 일해요" ? "명이 일해요" : unit}` : "아직 비어 있어요"} · ${face} 만족도 ${sat?.score ?? "–"}</div>` +
       `<ul>${reasons}</ul><div class="status">${status}</div>`;
     const close = el("button", "close", "×");
@@ -725,6 +898,12 @@ export class BuildUI {
       "",
       `<h2>도움말</h2>
       <p>🛣️ <b>길</b>: 바깥 길과 이어지게 길을 그려요.<br />🏠 <b>구역</b>: 길 옆에 주거·상업·공업 구역을 칠해요.<br />살기 좋고 필요한 건물이 있으면 사람들이 들어와 건물이 지어지고, 점점 커져요.<br />건물을 누르면 만족도와 그 이유를 볼 수 있어요.</p>
+      <p><b>길 넓히기</b>는 왕복 4차로나 8차로를 골라 원래 길을 따라 그려요. 확장 방향을 바꾸면 반대편으로 넓힐 수 있어요. 건물이나 시설을 철거하기 전에는 주민 공청회를 열 수 있어요.</p>
+      <p><b>보행 신호</b>가 초록색이면 주민들이 횡단보도를 건너요. 깜빡일 때는 건너던 사람만 건너고, 차는 모두 건널 때까지 기다려요. 신호등이 없는 곳에서도 차가 양보해요.</p>
+      <p><b>재개발조합</b>은 아파트 단지를 함께 짓자고 뜻을 모은 주민들이 만든 모임이에요. 후보지에서 세 가구 중 두 가구 이상이 가입하면 생겨요. <b>주민 → 지도에서 보기</b>를 누르면 노란 선으로 그 땅을 표시해요.</p>
+      <p>🏘️ <b>재개발 승인 요청</b>이 오면 주민 공청회를 열어 보세요. 이사비를 도울 때와 돕지 않을 때 각각 몇 가구가 찬성할까요? 지금 결정하기 어렵다면 이틀 동안 승인을 미룰 수 있어요.</p>
+      <p>🏗️ <b>승인한 단지</b>는 주민 카드에서 배치도를 보고 이주를 시작해요. 임시 거처로 간 주민이 먼저 돌아오고, 일자리와 만족도에 따라 새 이웃도 들어와요. ‘단지 보러 가기’를 누르면 공사와 입주 모습을 볼 수 있어요.</p>
+      <p><b>동네 지도</b>에서 주거지를 누르면 동네 크기와 가구 수가 보여요. 맞닿은 주거지가 한 블록이에요. 왕복 2차로 건너편도 같은 동네가 돼요. 강과 왕복 4차로 이상의 큰길은 건너지 않아요.</p>
       <p>두 손가락으로 지도를 움직이고, 벌려서 확대해요.</p>`,
     );
     const row = el("div", "row");

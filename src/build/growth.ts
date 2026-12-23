@@ -2,6 +2,8 @@ import { ZONE_LEVELS, ZONE_NAMES, type Zone } from "./buildings";
 import { BuildCity, DIRS, GRID, RIVER, cellIndex, singleMax, zoneMax, type Lot } from "./city";
 import { COSTS, FACILITY_TYPES, SEWAGE_CAPACITY, type FacilityKind } from "./facilities";
 import { updateServices } from "./services";
+import { inApprovedSite, updateRedevelopment } from "./redevelopment";
+import { advanceEstates, units } from "./estate";
 import { TAX_LEVELS, policyUpkeep } from "./policies";
 import {
   ACTIVITY_TYPES,
@@ -75,6 +77,7 @@ export function capacity(zone: Zone, level: number, seed: number) {
 
 /** Capacity of a lot, smaller when a rebuild meeting agreed on fewer floors or a garden. */
 export function lotCapacity(lot: Lot) {
+  if (lot.tower) return units(lot.tower);
   const c = capacity(lot.zone, lot.level, lot.seed);
   return lot.rebuild ? Math.round(c * REBUILD_CAPACITY[lot.rebuild]) : c;
 }
@@ -186,7 +189,7 @@ export function satisfaction(
       if (a && (!access || (a.connected && !access.connected))) access = a;
     }
   if (!access?.connected) add("🚧", "바깥으로 이어진 길이 없어요", -45);
-  const jam = access && ctx.congestion ? ctx.congestion[cellIndex(access.x, access.z)] : 0;
+  const jam = access && ctx.congestion ? ctx.congestion[city.roads.nodes[cellIndex(access.x, access.z)]] : 0;
   if (jam > 0.35) add("🚗", "앞길이 자주 막혀요", -Math.round(jam * 20));
 
   const nearest = (list: { x: number; z: number }[]) => list.reduce((m, q) => Math.min(m, dist(p, q)), Infinity);
@@ -263,6 +266,9 @@ export function satisfaction(
     for (const l of city.lots.values())
       if (l.rebuild === "garden" && l.stage === "built" && Math.hypot(l.x + 0.5 - p.x, l.z + 0.5 - p.z) <= 3.5) garden = true;
     if (garden) add("🌷", "단지 안 공원이 가까워요", 4);
+    if (city.community.redevelopments.some((s) => s.works?.phase === "complete" && s.cells.includes(s.works.layout.playground) &&
+        Math.hypot((s.works.layout.playground % GRID) - p.x, Math.floor(s.works.layout.playground / GRID) - p.z) <= 4))
+      add("🛝", "단지 놀이터가 가까워요", 3);
     const river = toRiver;
     const dirt = city.services.river[Math.max(0, Math.min(GRID - 1, Math.round(p.z)))];
     if (river <= 4 && dirt > 0.3) add("🤢", "강에서 냄새가 나요", -Math.round(4 + 12 * dirt));
@@ -300,6 +306,7 @@ export function mergeBlock(city: BuildCity, lot: Lot): { x: number; z: number } 
   const need = singleMax(lot.zone);
   for (const [ox, oz] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
     const bx = lot.x - ox, bz = lot.z - oz;
+    if (lot.zone === "residential" && inApprovedSite(city, bx, bz)) continue;
     let ok = true, front = 0, back = 0;
     for (let dz = 0; dz < 2 && ok; dz++)
       for (let dx = 0; dx < 2 && ok; dx++) {
@@ -327,7 +334,10 @@ export function mergeBlock(city: BuildCity, lot: Lot): { x: number; z: number } 
 /** One-line growth status for the lot inspector. */
 export function growthStatus(city: BuildCity, lot: Lot, sat: Satisfaction, d: Demand): string {
   if (lot.stage === "construction") return `🏗️ 짓는 중이에요 (${Math.round(lot.progress * 100)}%)`;
+  if (lot.tower) return `🏘️ ${lot.tower.floors}층 · ${lot.occupants} / ${units(lot.tower)}가구 입주`;
   if (lot.level >= zoneMax(lot.zone)) return "⭐ 이 구역에서 가장 큰 건물이에요";
+  if (lot.zone === "residential" && city.community.redevelopments.some((s) => s.approval && s.cells.includes(cellIndex(lot.x, lot.z))))
+    return "🏘️ 단지 재개발을 승인한 곳이에요. 이 집을 옆집과 따로 합치지 않아요.";
   if (sat.score < growThreshold(lot.level)) return "😐 더 살기 좋아지면 커질 수 있어요";
   if (d.value[lot.zone] <= 0.1) return `📉 지금은 ${ZONE_NAMES[lot.zone].name} 건물이 더 필요하지 않아요`;
   if (city.hours - lot.builtAt < SETTLE_HOURS) return "⏳ 지은 지 얼마 안 됐어요";
@@ -348,9 +358,10 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
   const news: string[] = [];
   city.hours += 1;
   if (city.hours % 24 === 6) news.push(...payDay(city));
+  const estates = advanceEstates(city, news);
   // 1. construction
   for (const lot of city.lots.values()) {
-    if (lot.stage !== "construction") continue;
+    if (lot.stage !== "construction" || estates.has(cellIndex(lot.x, lot.z))) continue;
     lot.buildLeft -= 1;
     lot.progress = Math.min(1, 1 - lot.buildLeft / lot.buildTotal);
     if (lot.buildLeft <= 0) {
@@ -377,7 +388,7 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
     const candidates: number[] = [];
     for (let i = 0; i < GRID * GRID; i++) {
       const c = city.cells[i];
-      if (c.zone !== zone || c.lot !== null) continue;
+      if (c.zone !== zone || c.lot !== null || estates.has(i)) continue;
       // single-cell buildings need their own street front; back cells wait for a 2×2 building
       const a = city.accessRoad(i % GRID, (i / GRID) | 0, 1);
       if (a && conn[cellIndex(a.x, a.z)]) candidates.push(i);
@@ -394,6 +405,7 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
   // 3. rebuilding bigger
   ctx = context(city, congestion);
   for (const lot of [...city.lots.values()]) {
+    if (estates.has(cellIndex(lot.x, lot.z))) continue;
     if (!city.lots.has(lot.id) || lot.stage !== "built" || lot.level >= zoneMax(lot.zone)) continue;
     if (city.hours - lot.builtAt < SETTLE_HOURS || d.value[lot.zone] <= 0.1) continue;
     const sat = satisfaction(city, ctx, lot.zone, lot);
@@ -425,6 +437,7 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
   // 4. people move out of places they dislike, and back in when things improve
   let leaving = 0;
   for (const lot of city.lots.values()) {
+    if (estates.has(cellIndex(lot.x, lot.z)) && (!lot.tower || lot.builtAt === city.hours)) continue;
     if (lot.stage !== "built") continue;
     const sat = sats.get(lot.id)!.score;
     const cap = lotCapacity(lot);
@@ -438,6 +451,7 @@ export function stepHour(city: BuildCity, congestion?: Float32Array): HourResult
     }
   }
   if (leaving && city.hours % 6 === 0) news.push("😟 살기 불편해서 떠나는 사람이 생겼어요. 건물을 눌러 이유를 찾아보세요");
+  news.push(...updateRedevelopment(city, true));
   return { demand: demand(context(city, congestion).totals), satisfaction: sats, news };
 }
 

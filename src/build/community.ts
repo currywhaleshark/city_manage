@@ -1,4 +1,5 @@
 import type { BuildCity, Lot } from "./city";
+import type { Redevelopment } from "./redevelopment";
 import { GRID, RIVER, cellIndex } from "./city";
 import { FACILITY_TYPES, type Facility, type FacilityKind } from "./facilities";
 import type { Satisfaction } from "./growth";
@@ -352,7 +353,7 @@ export const VOTE_PEOPLE = 500;
 export const VOTE_POT = 200;
 export const VOTE_EVERY = 72;
 
-/** A neighbourhood for the vote: homes grouped around a centre, named by where it lies in town. */
+/** Temporary voting groups are separate from the residential map. */
 export interface Area {
   name: string;
   x: number;
@@ -395,7 +396,7 @@ export function neighbourhoods(city: BuildCity): Area[] {
   return cs.map((c) => {
     const dir = DIRECTION[(Math.round(Math.atan2(c.z - mid.z, c.x - mid.x) / (Math.PI / 4)) + 8) % 8];
     const across = c.x > RIVER.x1 ? "강 건너 " : "";
-    let name = `${across}${dir} 마을`;
+    let name = `${across}${dir} 모둠`;
     const n = (used.get(name) ?? 0) + 1;
     used.set(name, n);
     if (n > 1) name += ` ${n}`;
@@ -616,6 +617,7 @@ export interface CommunityState {
   log: LogEntry[];
   nextId: number;
   rebuilds: RebuildProposal[];
+  redevelopments: Redevelopment[];
   /** Blocks put off until this hour, by top-left cell. */
   rebuildHold: Map<number, number>;
   /** Community centre id → hour its council formed. */
@@ -630,6 +632,7 @@ export const emptyCommunity = (): CommunityState => ({
   log: [],
   nextId: 1,
   rebuilds: [],
+  redevelopments: [],
   rebuildHold: new Map(),
   councils: new Map(),
   activities: [],
